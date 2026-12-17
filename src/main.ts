@@ -16,11 +16,14 @@ import { CHAT_VIEW_TYPE, ChatView } from "./view";
 import { isMobile } from "./platform";
 import { oaAnnotateTools } from "./images/geometry";
 import { oaSanitizeModelCategories } from "./models/categories";
+import type { OpenRouterSignIn } from "./oauth/openrouter";
 
 const SETTINGS_CHANGED_EVENT = "open-agent:settings-changed";
 
 export default class OpenAgentPlugin extends Plugin {
 	settings: PluginSettings = DEFAULT_SETTINGS;
+	/** A PKCE sign-in waiting for its code. Never written to the data file. */
+	pendingOpenRouterSignIn: OpenRouterSignIn | null = null;
 	sessionStore!: SessionStore;
 	private toolRegistry!: ToolRegistry;
 	private undo!: UndoBuffer;

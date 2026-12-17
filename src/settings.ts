@@ -1,4 +1,4 @@
-import { App, PluginSettingTab, Setting } from "obsidian";
+import { App, Notice, PluginSettingTab, Setting } from "obsidian";
 import type OpenAgentPlugin from "./main";
 import { DEFAULT_CONSENT, type ConsentSettings } from "./consent/manager";
 import { oaBuildModelOptionGroups, oaCatalogWithCurrent, type ModelCategory, type ModelCategoryKind } from "./models/categories";
@@ -9,6 +9,13 @@ import type { AgentPack } from "./packs/types";
 import { oaFetchModelIds, oaModelEligibleOrUnknown } from "./provider";
 import type { OpenAICompatibleConfig } from "./provider-config";
 import { oaGeminiTextModelIds } from "./tools/web/gemini-models";
+import {
+	OPENROUTER_BASE_URL,
+	oaExchangeOpenRouterCode,
+	oaOpenExternal,
+	oaParseOpenRouterCode,
+	oaStartOpenRouterSignIn,
+} from "./oauth/openrouter";
 import type { ConsentMode } from "./types";
 
 export type ProviderId = "openai-compatible";
@@ -66,6 +73,9 @@ export class OpenAgentSettingsTab extends PluginSettingTab {
 	private modelSelectPainters: Array<() => void> = [];
 	/** Outlives every paint of the tab, so an open category stays open. */
 	private readonly categoriesState = oaNewCategoriesSectionState();
+	private openRouterSignInContainer: HTMLElement | null = null;
+	/** The code the user pasted, held until the exchange runs. */
+	private openRouterCode = "";
 
 	constructor(app: App, plugin: OpenAgentPlugin) {
 		super(app, plugin);
@@ -130,6 +140,20 @@ export class OpenAgentSettingsTab extends PluginSettingTab {
 				txt.inputEl.type = "password";
 				txt.inputEl.autocomplete = "off";
 			});
+
+		new Setting(containerEl)
+			.setName("Sign in to OpenRouter")
+			.setDesc(
+				"Opens the OpenRouter page. Paste the code it shows below. The key it issues replaces the API key above, and the base URL becomes the OpenRouter one.",
+			)
+			.addButton((btn) =>
+				btn.setButtonText("Connect").onClick(async () => {
+					this.startOpenRouterSignIn();
+				}),
+			);
+
+		this.openRouterSignInContainer = containerEl.createDiv();
+		this.renderOpenRouterSignIn(this.openRouterSignInContainer);
 
 		let geminiModelContainer: HTMLElement | null = null;
 
@@ -505,6 +529,51 @@ export class OpenAgentSettingsTab extends PluginSettingTab {
 					await this.plugin.saveSettings();
 				});
 			});
+	}
+
+	/** Open the OpenRouter page and show the code field for the headless flow. */
+	private startOpenRouterSignIn(): void {
+		this.openRouterCode = "";
+		this.plugin.pendingOpenRouterSignIn = oaStartOpenRouterSignIn();
+		oaOpenExternal(this.plugin.pendingOpenRouterSignIn.url);
+		if (this.openRouterSignInContainer) this.renderOpenRouterSignIn(this.openRouterSignInContainer);
+	}
+
+	/** Paint the paste row while a sign-in waits for its code. */
+	private renderOpenRouterSignIn(container: HTMLElement): void {
+		container.empty();
+		if (!this.plugin.pendingOpenRouterSignIn) return;
+		new Setting(container)
+			.setName("Authorization code")
+			.setDesc("Copy the code from the OpenRouter page. It expires after ten minutes.")
+			.addText((txt) =>
+				txt.setPlaceholder("Paste the code").onChange((value) => {
+					this.openRouterCode = value;
+				}),
+			)
+			.addButton((btn) =>
+				btn.setButtonText("Finish").onClick(async () => {
+					await this.finishOpenRouterSignIn();
+				}),
+			);
+	}
+
+	/** Exchange the pasted code for a key, then store the key and the base URL. */
+	private async finishOpenRouterSignIn(): Promise<void> {
+		const pending = this.plugin.pendingOpenRouterSignIn;
+		if (!pending) return;
+		try {
+			const key = await oaExchangeOpenRouterCode(oaParseOpenRouterCode(this.openRouterCode), pending.verifier);
+			this.plugin.pendingOpenRouterSignIn = null;
+			this.openRouterCode = "";
+			this.plugin.settings.baseUrl = OPENROUTER_BASE_URL;
+			this.plugin.settings.apiKey = key;
+			await this.plugin.saveSettings();
+			new Notice("Signed in to OpenRouter.");
+			this.display();
+		} catch (err) {
+			new Notice(err instanceof Error ? err.message : "OpenRouter sign-in failed.");
+		}
 	}
 
 	private consentDesc(key: keyof ConsentSettings): string {
