@@ -28,6 +28,7 @@ export interface PluginSettings {
 	imageModel: string;
 	geminiApiKey: string;
 	geminiModel: string;
+	exaApiKey: string;
 	systemPrompt: string;
 	consent: ConsentSettings;
 	packProviderOverrides: Record<string, Record<string, Partial<OpenAICompatibleConfig>>>;
@@ -42,6 +43,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
 	imageModel: "",
 	geminiApiKey: "",
 	geminiModel: "gemini-flash-latest",
+	exaApiKey: "",
 	systemPrompt: "",
 	consent: { ...DEFAULT_CONSENT },
 	packProviderOverrides: {},
@@ -59,6 +61,27 @@ export function oaGeminiSettings(s: PluginSettings): { apiKey: string; model: st
 		apiKey: storedString(s.geminiApiKey).trim(),
 		model: storedString(s.geminiModel).trim() || DEFAULT_SETTINGS.geminiModel,
 	};
+}
+
+/** Reads the stored Exa fields as text. */
+export function oaExaSettings(s: PluginSettings): { apiKey: string } {
+	return { apiKey: storedString(s.exaApiKey).trim() };
+}
+
+/** Reads the OpenRouter web-search settings when the plugin points at OpenRouter. */
+export function oaOpenRouterSearchSettings(s: PluginSettings): { apiKey: string; baseUrl: string } | null {
+	const apiKey = storedString(s.apiKey).trim();
+	const baseUrl = storedString(s.baseUrl).trim();
+	if (!apiKey || !baseUrl) return null;
+	let parsed: URL;
+	try {
+		parsed = new URL(baseUrl);
+	} catch {
+		return null;
+	}
+	if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+	if (parsed.hostname !== "openrouter.ai") return null;
+	return { apiKey, baseUrl: baseUrl.replace(/\/+$/, "") };
 }
 
 export function isConfigured(s: PluginSettings): boolean {
@@ -179,6 +202,22 @@ export class OpenAgentSettingsTab extends PluginSettingTab {
 
 		geminiModelContainer = containerEl.createDiv();
 		this.renderGeminiModelSetting(geminiModelContainer);
+
+		new Setting(containerEl)
+			.setName("Exa API key (optional)")
+			.setDesc(
+				"Leave empty to use the free Exa MCP search. Set a key for unthrottled Exa search. Gemini and OpenRouter run before Exa when configured. Stored in the vault data file.",
+			)
+			.addText((txt) => {
+				txt.setPlaceholder("")
+					.setValue(this.plugin.settings.exaApiKey)
+					.onChange(async (v) => {
+						this.plugin.settings.exaApiKey = v;
+						await this.plugin.saveSettings();
+					});
+				txt.inputEl.type = "password";
+				txt.inputEl.autocomplete = "off";
+			});
 
 		const modelContainer = containerEl.createDiv();
 		this.renderModelSetting(

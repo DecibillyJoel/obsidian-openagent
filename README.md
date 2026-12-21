@@ -44,7 +44,7 @@ Open Settings → OpenAgent and fill in:
 
 ## Privacy & network use
 
-This plugin makes network requests **only** to the LLM endpoint you configure (e.g. OpenAI, OpenRouter, Ollama, LM Studio). No data is sent to any other server.
+This plugin makes network requests to the LLM endpoint you configure (e.g. OpenAI, OpenRouter, Ollama, LM Studio). The research tool also sends queries to a web search provider: Gemini when you set a Gemini API key, then OpenRouter when your endpoint is OpenRouter, then Exa. Free Exa search needs no key. An optional Exa API key uses the Exa API instead of the free Exa MCP endpoint.
 
 With vault tools enabled, the agent may transmit note bodies, paths, frontmatter, and tags to that endpoint — only use endpoints you trust.
 

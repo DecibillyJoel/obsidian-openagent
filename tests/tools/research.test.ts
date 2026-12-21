@@ -224,19 +224,19 @@ describe("research tool", () => {
 		});
 	});
 
-	it("is unavailable without a key and is then absent from the registry list", () => {
+	it("is available without a Gemini key because the Exa fallback needs no key", () => {
 		const settings = settingsWith({ geminiApiKey: "" });
-		expect(researchTool(settings).isAvailable?.()).toBe(false);
+		expect(researchTool(settings).isAvailable?.()).toBe(true);
 
 		const registry = new ToolRegistry();
 		registry.registerAll(webTools(() => settings));
 
-		expect(registry.list().map((tool) => tool.name)).toEqual(["web_fetch", "web_read"]);
-		expect(registry.get("research")).toBeUndefined();
+		expect(registry.list().map((tool) => tool.name)).toEqual(["web_fetch", "web_read", "research"]);
+		expect(registry.get("research")?.name).toBe("research");
 	});
 
-	it("is unavailable when the key holds only spaces", () => {
-		expect(researchTool(settingsWith({ geminiApiKey: "   " })).isAvailable?.()).toBe(false);
+	it("is available when the Gemini key holds only spaces", () => {
+		expect(researchTool(settingsWith({ geminiApiKey: "   " })).isAvailable?.()).toBe(true);
 	});
 
 	it("is available with a key and is then listed by the registry", () => {
@@ -384,5 +384,276 @@ describe("research tool", () => {
 		expect(errorOf(result).startsWith("GeminiRequestRejected")).toBe(true);
 		expect(errorOf(result)).toContain("HTTP 200");
 		expect(errorOf(result)).not.toContain("GeminiNoAnswer");
+	});
+});
+
+
+const OPENROUTER_KEY = "fake-openrouter-key-not-a-secret";
+const OPENROUTER_BASE = "https://openrouter.ai/api/v1";
+const OPENROUTER_MODEL = "google/gemma-4-31b-it";
+const OPENROUTER_SUCCESS = {
+	choices: [
+		{
+			message: {
+				content: "OpenRouter answer.",
+				annotations: [
+					{
+						type: "url_citation",
+						url_citation: {
+							title: "OpenRouter source",
+							url: "https://openrouter.example/source",
+							content: "The source snippet.",
+						},
+					},
+				],
+			},
+		},
+	],
+};
+const EXA_MCP_RESULT = {
+	jsonrpc: "2.0",
+	id: 1,
+	result: {
+		content: [
+			{
+				type: "text",
+				text: "Title: Exa source\nURL: https://exa.example/source\nText: The Exa snippet.\n---",
+			},
+		],
+	},
+};
+const EXA_API_SUCCESS = {
+	results: [
+		{
+			title: "Exa API source",
+			url: "https://api.exa.example/source",
+			highlights: ["The API snippet."],
+		},
+	],
+};
+
+function openRouterSettings(overrides: Partial<PluginSettings> = {}): PluginSettings {
+	return {
+		...DEFAULT_SETTINGS,
+		baseUrl: OPENROUTER_BASE,
+		apiKey: OPENROUTER_KEY,
+		geminiApiKey: "",
+		...overrides,
+	};
+}
+
+describe("research provider fallbacks", () => {
+	it("uses OpenRouter with the plugin sign-in key when Gemini is not set", async () => {
+		requestUrlMock.mockResolvedValueOnce(jsonResponse(200, OPENROUTER_SUCCESS));
+
+		const result = await runResearch(openRouterSettings());
+
+		expect(result).toEqual({
+			ok: true,
+			value: {
+				text: "OpenRouter answer.",
+				sources: [{ title: "OpenRouter source", uri: "https://openrouter.example/source" }],
+				model: OPENROUTER_MODEL,
+			},
+		});
+		expect(requestUrlMock).toHaveBeenCalledTimes(1);
+		const request = requestAt();
+		expect(request.url).toBe(`${OPENROUTER_BASE}/chat/completions`);
+		expect(request.method).toBe("POST");
+		expect(request.headers).toEqual({
+			Authorization: `Bearer ${OPENROUTER_KEY}`,
+			"Content-Type": "application/json",
+		});
+		expect(JSON.parse(request.body)).toEqual({
+			model: OPENROUTER_MODEL,
+			messages: [
+				{
+					role: "user",
+					content: `Search the web for the query below. Answer it in at most 60 words.\n\nQuery: ${QUERY}`,
+				},
+			],
+			plugins: [{ id: "web" }],
+			max_tokens: 300,
+		});
+	});
+
+	it("falls back from Gemini to OpenRouter", async () => {
+		requestUrlMock
+			.mockResolvedValueOnce(jsonResponse(429, { error: { code: 429 } }))
+			.mockResolvedValueOnce(jsonResponse(200, OPENROUTER_SUCCESS));
+
+		const result = await runResearch(settingsWith({ baseUrl: OPENROUTER_BASE, apiKey: OPENROUTER_KEY }));
+
+		expect(result.ok).toBe(true);
+		if (result.ok) expect((result.value as { model: string }).model).toBe(OPENROUTER_MODEL);
+		expect(requestUrlMock).toHaveBeenCalledTimes(2);
+		expect(requestAt(0).url).toBe(`${ENDPOINT}/${DEFAULT_MODEL}:generateContent`);
+		expect(requestAt(1).url).toBe(`${OPENROUTER_BASE}/chat/completions`);
+	});
+
+	it("falls back from Gemini to OpenRouter to Exa in order", async () => {
+		requestUrlMock
+			.mockResolvedValueOnce(jsonResponse(500, { error: { code: 500 } }))
+			.mockResolvedValueOnce(jsonResponse(500, { error: { code: 500 } }))
+			.mockResolvedValueOnce(jsonResponse(200, EXA_MCP_RESULT));
+
+		const result = await runResearch(settingsWith({ baseUrl: OPENROUTER_BASE, apiKey: OPENROUTER_KEY }));
+
+		expect(result).toEqual({
+			ok: true,
+			value: {
+				text: "The Exa snippet.\nSource: Exa source (https://exa.example/source)",
+				sources: [{ title: "Exa source", uri: "https://exa.example/source" }],
+				model: "exa-mcp",
+			},
+		});
+		expect(requestUrlMock).toHaveBeenCalledTimes(3);
+		expect(requestAt(0).url).toContain("generativelanguage.googleapis.com");
+		expect(requestAt(1).url).toBe(`${OPENROUTER_BASE}/chat/completions`);
+		expect(requestAt(2).url).toBe("https://mcp.exa.ai/mcp?tools=web_search_exa");
+	});
+
+	it("uses free Exa MCP search without any API key", async () => {
+		requestUrlMock.mockResolvedValueOnce(jsonResponse(200, EXA_MCP_RESULT));
+
+		const result = await runResearch(settingsWith({ geminiApiKey: "" }));
+
+		expect(result).toEqual({
+			ok: true,
+			value: {
+				text: "The Exa snippet.\nSource: Exa source (https://exa.example/source)",
+				sources: [{ title: "Exa source", uri: "https://exa.example/source" }],
+				model: "exa-mcp",
+			},
+		});
+		expect(requestUrlMock).toHaveBeenCalledTimes(1);
+		const request = requestAt();
+		expect(request.url).toBe("https://mcp.exa.ai/mcp?tools=web_search_exa");
+		expect(request.method).toBe("POST");
+		expect(request.headers).toEqual({
+			"Content-Type": "application/json",
+			Accept: "application/json, text/event-stream",
+			"x-exa-source": "obsidian-openagent",
+		});
+		expect(JSON.parse(request.body)).toEqual({
+			jsonrpc: "2.0",
+			id: 1,
+			method: "tools/call",
+			params: { name: "web_search_exa", arguments: { query: QUERY, numResults: 5 } },
+		});
+	});
+
+	it("accepts an Exa MCP SSE response", async () => {
+		const sse = `event: message\ndata: ${JSON.stringify(EXA_MCP_RESULT)}\n\n`;
+		requestUrlMock.mockResolvedValueOnce({ status: 200, text: sse });
+
+		const result = await runResearch(settingsWith({ geminiApiKey: "" }));
+
+		expect(result.ok).toBe(true);
+		if (result.ok) expect((result.value as { model: string }).model).toBe("exa-mcp");
+	});
+
+	it("does not use OpenRouter while the base URL is not OpenRouter", async () => {
+		requestUrlMock.mockResolvedValueOnce(jsonResponse(200, EXA_MCP_RESULT));
+
+		const result = await runResearch({
+			...DEFAULT_SETTINGS,
+			baseUrl: "https://api.openai.com/v1",
+			apiKey: OPENROUTER_KEY,
+			geminiApiKey: "",
+		});
+
+		expect(result.ok).toBe(true);
+		expect(requestUrlMock).toHaveBeenCalledTimes(1);
+		expect(requestAt(0).url).toBe("https://mcp.exa.ai/mcp?tools=web_search_exa");
+	});
+
+	it("uses the Exa API when an Exa key is set", async () => {
+		requestUrlMock.mockResolvedValueOnce(jsonResponse(200, EXA_API_SUCCESS));
+
+		const result = await runResearch(settingsWith({ geminiApiKey: "", exaApiKey: "fake-exa-key" }));
+
+		expect(result).toEqual({
+			ok: true,
+			value: {
+				text: "The API snippet.\nSource: Exa API source (https://api.exa.example/source)",
+				sources: [{ title: "Exa API source", uri: "https://api.exa.example/source" }],
+				model: "exa",
+			},
+		});
+		const request = requestAt();
+		expect(request.url).toBe("https://api.exa.ai/search");
+		expect(request.headers["x-api-key"]).toBe("fake-exa-key");
+		expect(JSON.parse(request.body)).toEqual({
+			query: QUERY,
+			type: "auto",
+			numResults: 5,
+			contents: { highlights: true },
+		});
+	});
+
+	it("falls back to Exa when OpenRouter returns an empty answer", async () => {
+		requestUrlMock
+			.mockResolvedValueOnce(jsonResponse(200, { choices: [{ message: { content: "", annotations: [] } }] }))
+			.mockResolvedValueOnce(jsonResponse(200, EXA_MCP_RESULT));
+
+		const result = await runResearch(openRouterSettings());
+
+		expect(result.ok).toBe(true);
+		if (result.ok) expect((result.value as { model: string }).model).toBe("exa-mcp");
+		expect(requestUrlMock).toHaveBeenCalledTimes(2);
+	});
+
+	it("falls back to Exa after an OpenRouter transport failure", async () => {
+		requestUrlMock
+			.mockRejectedValueOnce(new Error(`rejected while sending ${OPENROUTER_KEY}`))
+			.mockResolvedValueOnce(jsonResponse(200, EXA_MCP_RESULT));
+
+		const result = await runResearch(openRouterSettings());
+
+		expect(result.ok).toBe(true);
+		if (result.ok) expect((result.value as { model: string }).model).toBe("exa-mcp");
+		expect(requestUrlMock).toHaveBeenCalledTimes(2);
+		expect(requestAt(1).url).toBe("https://mcp.exa.ai/mcp?tools=web_search_exa");
+	});
+
+	it("hides the OpenRouter key when the fallback also fails", async () => {
+		requestUrlMock
+			.mockRejectedValueOnce(new Error(`rejected while sending ${OPENROUTER_KEY}`))
+			.mockResolvedValueOnce(jsonResponse(500, { error: { code: 500 } }));
+
+		const result = await runResearch(openRouterSettings());
+
+		expect(result.ok).toBe(false);
+		expect(JSON.stringify(result)).not.toContain(OPENROUTER_KEY);
+		expect(JSON.stringify(result)).toContain("[redacted]");
+	});
+
+	it("reports the free Exa rate limit when Exa is the only provider", async () => {
+		requestUrlMock.mockResolvedValueOnce(
+			jsonResponse(200, {
+				jsonrpc: "2.0",
+				id: 1,
+				result: { _meta: { "ai.exa/rateLimited": true }, content: [] },
+			}),
+		);
+
+		const result = await runResearch(settingsWith({ geminiApiKey: "" }));
+
+		expect(result.ok).toBe(false);
+		expect(errorOf(result).startsWith("ExaRateLimited")).toBe(true);
+	});
+
+	it("returns the first provider failure when every provider fails", async () => {
+		requestUrlMock
+			.mockResolvedValueOnce(jsonResponse(429, { error: { code: 429 } }))
+			.mockResolvedValueOnce(jsonResponse(500, { error: { code: 500 } }))
+			.mockResolvedValueOnce(jsonResponse(500, { error: { code: 500 } }));
+
+		const result = await runResearch(settingsWith({ baseUrl: OPENROUTER_BASE, apiKey: OPENROUTER_KEY }));
+
+		expect(result.ok).toBe(false);
+		expect(errorOf(result).startsWith("GeminiRateLimited")).toBe(true);
+		expect(requestUrlMock).toHaveBeenCalledTimes(3);
 	});
 });

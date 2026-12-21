@@ -1,5 +1,12 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { DEFAULT_SETTINGS, OpenAgentSettingsTab, isConfigured, type PluginSettings } from "../src/settings";
+import {
+	DEFAULT_SETTINGS,
+	OpenAgentSettingsTab,
+	isConfigured,
+	oaExaSettings,
+	oaOpenRouterSearchSettings,
+	type PluginSettings,
+} from "../src/settings";
 import { oaSanitizeModelCategories } from "../src/models/categories";
 import { MockElement, createMockApp, requestUrlMock, settingControls } from "./setup";
 
@@ -359,5 +366,51 @@ describe("Gemini model dropdown in settings", () => {
 		await clickGeminiFetch();
 		expect(row.notice()?.textContent).toBe("");
 		expect(optgroupValuesOf(row.select)).toEqual(["gemini-2.5-flash", "gemini-3.8-flash"]);
+	});
+});
+
+
+describe("web research provider settings", () => {
+	it("defaults the Exa key to an empty string", () => {
+		expect(DEFAULT_SETTINGS.exaApiKey).toBe("");
+	});
+
+	it("trims the Exa key and ignores a non-string value", () => {
+		expect(oaExaSettings({ ...DEFAULT_SETTINGS, exaApiKey: "  exa-key  " })).toEqual({ apiKey: "exa-key" });
+		expect(oaExaSettings({ ...DEFAULT_SETTINGS, exaApiKey: 42 as unknown as string })).toEqual({ apiKey: "" });
+	});
+
+	it("returns OpenRouter search settings when the base URL is OpenRouter", () => {
+		expect(
+			oaOpenRouterSearchSettings({
+				...DEFAULT_SETTINGS,
+				baseUrl: "https://openrouter.ai/api/v1/",
+				apiKey: "  or-key  ",
+			}),
+		).toEqual({ apiKey: "or-key", baseUrl: "https://openrouter.ai/api/v1" });
+	});
+
+	it("does not use OpenRouter search for another host or a missing key", () => {
+		expect(
+			oaOpenRouterSearchSettings({
+				...DEFAULT_SETTINGS,
+				baseUrl: "https://api.openai.com/v1",
+				apiKey: "or-key",
+			}),
+		).toBeNull();
+		expect(
+			oaOpenRouterSearchSettings({
+				...DEFAULT_SETTINGS,
+				baseUrl: "https://openrouter.ai/api/v1",
+				apiKey: "   ",
+			}),
+		).toBeNull();
+		expect(
+			oaOpenRouterSearchSettings({
+				...DEFAULT_SETTINGS,
+				baseUrl: "not a url",
+				apiKey: "or-key",
+			}),
+		).toBeNull();
 	});
 });

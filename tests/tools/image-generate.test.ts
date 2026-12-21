@@ -96,6 +96,7 @@ function settings(overrides: Partial<PluginSettings> = {}): PluginSettings {
 		imageModel: "google/gemini-3.1-flash-image-preview",
 		geminiApiKey: "",
 		geminiModel: "gemini-2.5-flash",
+		exaApiKey: "",
 		systemPrompt: "",
 		consent: {} as PluginSettings["consent"],
 		packProviderOverrides: {},
