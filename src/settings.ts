@@ -29,6 +29,7 @@ export interface PluginSettings {
 	geminiApiKey: string;
 	geminiModel: string;
 	exaApiKey: string;
+	openRouterSearchModel: string;
 	systemPrompt: string;
 	consent: ConsentSettings;
 	packProviderOverrides: Record<string, Record<string, Partial<OpenAICompatibleConfig>>>;
@@ -44,6 +45,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
 	geminiApiKey: "",
 	geminiModel: "gemini-flash-latest",
 	exaApiKey: "",
+	openRouterSearchModel: "google/gemma-4-31b-it",
 	systemPrompt: "",
 	consent: { ...DEFAULT_CONSENT },
 	packProviderOverrides: {},
@@ -69,7 +71,9 @@ export function oaExaSettings(s: PluginSettings): { apiKey: string } {
 }
 
 /** Reads the OpenRouter web-search settings when the plugin points at OpenRouter. */
-export function oaOpenRouterSearchSettings(s: PluginSettings): { apiKey: string; baseUrl: string } | null {
+export function oaOpenRouterSearchSettings(
+	s: PluginSettings,
+): { apiKey: string; baseUrl: string; model: string } | null {
 	const apiKey = storedString(s.apiKey).trim();
 	const baseUrl = storedString(s.baseUrl).trim();
 	if (!apiKey || !baseUrl) return null;
@@ -81,7 +85,8 @@ export function oaOpenRouterSearchSettings(s: PluginSettings): { apiKey: string;
 	}
 	if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
 	if (parsed.hostname !== "openrouter.ai") return null;
-	return { apiKey, baseUrl: baseUrl.replace(/\/+$/, "") };
+	const model = storedString(s.openRouterSearchModel).trim() || DEFAULT_SETTINGS.openRouterSearchModel;
+	return { apiKey, baseUrl: baseUrl.replace(/\/+$/, ""), model };
 }
 
 export function isConfigured(s: PluginSettings): boolean {
@@ -218,6 +223,21 @@ export class OpenAgentSettingsTab extends PluginSettingTab {
 				txt.inputEl.type = "password";
 				txt.inputEl.autocomplete = "off";
 			});
+
+		const openRouterSearchContainer = containerEl.createDiv();
+		this.renderModelSetting(
+			openRouterSearchContainer,
+			"OpenRouter search model",
+			"Model for the OpenRouter web search fallback. Uses the OpenRouter base URL and API key.",
+			() => this.plugin.settings.openRouterSearchModel,
+			async (v) => {
+				this.plugin.settings.openRouterSearchModel = v;
+				await this.plugin.saveSettings();
+			},
+			() => (oaOpenRouterSearchSettings(this.plugin.settings) ? this.plugin.settings.baseUrl : ""),
+			() => (oaOpenRouterSearchSettings(this.plugin.settings) ? this.plugin.settings.apiKey : ""),
+			"text",
+		);
 
 		const modelContainer = containerEl.createDiv();
 		this.renderModelSetting(

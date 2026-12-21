@@ -375,6 +375,26 @@ describe("web research provider settings", () => {
 		expect(DEFAULT_SETTINGS.exaApiKey).toBe("");
 	});
 
+	it("defaults the OpenRouter search model and reads a stored value", () => {
+		expect(DEFAULT_SETTINGS.openRouterSearchModel).toBe("google/gemma-4-31b-it");
+		expect(
+			oaOpenRouterSearchSettings({
+				...DEFAULT_SETTINGS,
+				baseUrl: "https://openrouter.ai/api/v1",
+				apiKey: "or-key",
+				openRouterSearchModel: "  vendor/search-model  ",
+			})?.model,
+		).toBe("vendor/search-model");
+		expect(
+			oaOpenRouterSearchSettings({
+				...DEFAULT_SETTINGS,
+				baseUrl: "https://openrouter.ai/api/v1",
+				apiKey: "or-key",
+				openRouterSearchModel: "   ",
+			})?.model,
+		).toBe(DEFAULT_SETTINGS.openRouterSearchModel);
+	});
+
 	it("trims the Exa key and ignores a non-string value", () => {
 		expect(oaExaSettings({ ...DEFAULT_SETTINGS, exaApiKey: "  exa-key  " })).toEqual({ apiKey: "exa-key" });
 		expect(oaExaSettings({ ...DEFAULT_SETTINGS, exaApiKey: 42 as unknown as string })).toEqual({ apiKey: "" });
@@ -387,7 +407,11 @@ describe("web research provider settings", () => {
 				baseUrl: "https://openrouter.ai/api/v1/",
 				apiKey: "  or-key  ",
 			}),
-		).toEqual({ apiKey: "or-key", baseUrl: "https://openrouter.ai/api/v1" });
+		).toEqual({
+			apiKey: "or-key",
+			baseUrl: "https://openrouter.ai/api/v1",
+			model: DEFAULT_SETTINGS.openRouterSearchModel,
+		});
 	});
 
 	it("does not use OpenRouter search for another host or a missing key", () => {

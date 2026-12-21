@@ -477,6 +477,16 @@ describe("research provider fallbacks", () => {
 		});
 	});
 
+	it("uses the configured OpenRouter search model", async () => {
+		requestUrlMock.mockResolvedValueOnce(jsonResponse(200, OPENROUTER_SUCCESS));
+
+		const result = await runResearch(openRouterSettings({ openRouterSearchModel: "vendor/search-model" }));
+
+		expect(result.ok).toBe(true);
+		if (result.ok) expect((result.value as { model: string }).model).toBe("vendor/search-model");
+		expect(JSON.parse(requestAt().body).model).toBe("vendor/search-model");
+	});
+
 	it("falls back from Gemini to OpenRouter", async () => {
 		requestUrlMock
 			.mockResolvedValueOnce(jsonResponse(429, { error: { code: 429 } }))

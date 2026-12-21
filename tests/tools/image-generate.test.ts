@@ -97,6 +97,7 @@ function settings(overrides: Partial<PluginSettings> = {}): PluginSettings {
 		geminiApiKey: "",
 		geminiModel: "gemini-2.5-flash",
 		exaApiKey: "",
+		openRouterSearchModel: "google/gemma-4-31b-it",
 		systemPrompt: "",
 		consent: {} as PluginSettings["consent"],
 		packProviderOverrides: {},

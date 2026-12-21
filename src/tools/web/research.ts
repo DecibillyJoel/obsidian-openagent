@@ -44,7 +44,6 @@ function oaCauseText(error: unknown, apiKey: string): string {
 const GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models";
 const EXA_API_ENDPOINT = "https://api.exa.ai/search";
 const EXA_MCP_URL = "https://mcp.exa.ai/mcp";
-const OPENROUTER_SEARCH_MODEL = "google/gemma-4-31b-it";
 const OPENROUTER_SEARCH_PROMPT =
 	"Search the web for the query below. Answer it in at most 60 words.\n\nQuery: ";
 
@@ -186,6 +185,7 @@ async function openRouterResearch(
 	query: string,
 	apiKey: string,
 	baseUrl: string,
+	model: string,
 ): Promise<ResearchAnswer> {
 	let transportError: unknown = null;
 	const response = await requestUrl({
@@ -193,7 +193,7 @@ async function openRouterResearch(
 		method: "POST",
 		headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
 		body: JSON.stringify({
-			model: OPENROUTER_SEARCH_MODEL,
+			model,
 			messages: [
 				{
 					role: "user",
@@ -273,7 +273,7 @@ async function openRouterResearch(
 	if (!text.trim() && sources.length === 0) {
 		throw new ResearchError(`OpenRouterNoAnswer: OpenRouter returned an empty answer, HTTP ${response.status}`);
 	}
-	return { text, sources, model: OPENROUTER_SEARCH_MODEL };
+	return { text, sources, model };
 }
 
 interface ExaResult {
@@ -505,7 +505,7 @@ export function webResearchTool(getSettings: () => PluginSettings): ToolDef<WebR
 			if (openRouter) {
 				attempts.push({
 					apiKey: openRouter.apiKey,
-					run: () => openRouterResearch(args.query, openRouter.apiKey, openRouter.baseUrl),
+					run: () => openRouterResearch(args.query, openRouter.apiKey, openRouter.baseUrl, openRouter.model),
 				});
 			}
 			attempts.push({
