@@ -12,5 +12,5 @@
   "build": "npm run build",
   "pack": "",
   "assets": ["main.js", "manifest.json", "styles.css"],
-  "nodeVersion": "20"
+  "nodeVersion": "22"
 }
