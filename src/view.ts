@@ -625,8 +625,6 @@ export class ChatView extends ItemView {
 		}
 		oaPaintModelSelect(select, pseudo, oaBuildModelOptionGroups(catalog, settings.modelCategories, kind));
 		select.value = selected;
-		const selectedIsStale = selected ? selectedStale : globalStale;
-		select.classList.toggle("open-agent-model-select-unavailable", selectedIsStale);
 	}
 
 	private refreshTextModelOptions(

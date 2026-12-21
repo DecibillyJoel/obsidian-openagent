@@ -1081,8 +1081,7 @@
 	text-decoration: line-through;
 }
 
-.open-agent-model-option-unavailable .open-agent-category-row-label,
-select.open-agent-model-select-unavailable {
+.open-agent-model-option-unavailable .open-agent-category-row-label {
 	color: var(--text-faint);
 	text-decoration: line-through;
 }
