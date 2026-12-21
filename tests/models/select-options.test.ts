@@ -47,6 +47,19 @@ describe("oaPaintModelSelect", () => {
         expect(here.classList.contains("open-agent-model-option-unavailable")).toBe(false);
     });
 
+    it("disables and marks an unavailable pseudo option", () => {
+        const select = new MockElement("select");
+        oaPaintModelSelect(select as unknown as HTMLSelectElement, [
+            { label: "Default: gone", value: "", available: false },
+            { label: "current", value: "current", available: true },
+        ], []);
+        const [gone, current] = select.children;
+        expect(gone.disabled).toBe(true);
+        expect(gone.classList.contains("open-agent-model-option-unavailable")).toBe(true);
+        expect(current.disabled).toBe(false);
+        expect(current.classList.contains("open-agent-model-option-unavailable")).toBe(false);
+    });
+
     it("clears a previous paint, including a stale section", () => {
         const select = new MockElement("select");
         const stale = select.createEl("optgroup", { attr: { label: "Old" } });

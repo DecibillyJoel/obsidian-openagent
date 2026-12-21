@@ -3,6 +3,7 @@ import type { ModelOptionGroup } from "./categories";
 export interface ModelSelectPseudoOption {
     label: string;
     value: string;
+    available?: boolean;
 }
 
 /**
@@ -22,6 +23,10 @@ export function oaPaintModelSelect(
     for (const entry of pseudo) {
         const option = select.createEl("option", { text: entry.label });
         option.value = entry.value;
+        if (entry.available === false) {
+            option.disabled = true;
+            option.addClass("open-agent-model-option-unavailable");
+        }
     }
     for (const group of groups) {
         const section = select.createEl("optgroup", { attr: { label: group.label } });

@@ -1043,6 +1043,10 @@ describe("ChatView pack UI", () => {
 		(view as unknown as { refreshTextModelOptions(): void }).refreshTextModelOptions();
 		expect(select.value).toBe("gone-model");
 		expect(optionValuesOf(select)).toEqual(["", "gone-model", "gpt-4o-mini", "gpt-4o-mini", "catalog-a"]);
+		const stale = select.children[1];
+		expect(stale?.disabled).toBe(true);
+		expect(stale?.classList.contains("open-agent-model-option-unavailable")).toBe(true);
+		expect(select.classList.contains("open-agent-model-select-unavailable")).toBe(true);
 	});
 
 	it("keeps a stored default text model the catalog missed", () => {
@@ -1063,9 +1067,13 @@ describe("ChatView pack UI", () => {
 		(view as unknown as { refreshTextModelOptions(): void }).refreshTextModelOptions();
 		expect(select.children[0]?.textContent).toBe("Default: gone-global");
 		expect(optionValuesOf(select)).toEqual(["", "gone-global", "catalog-a"]);
+		expect(select.children[0]?.disabled).toBe(true);
+		expect(select.children[0]?.classList.contains("open-agent-model-option-unavailable")).toBe(true);
+		expect(select.children[1]?.disabled).toBe(true);
+		expect(select.classList.contains("open-agent-model-select-unavailable")).toBe(true);
 	});
 
-	it("still drops a stored text model that cannot serve text", () => {
+	it("marks a stored text model that cannot serve text unavailable instead of replacing it", () => {
 		const app = createMockApp();
 		const { deps } = createDeps({
 			id: "session-a",
@@ -1082,8 +1090,34 @@ describe("ChatView pack UI", () => {
 			textModelCatalog: ["gpt-4o-mini", "catalog-a"],
 		});
 		(view as unknown as { refreshTextModelOptions(): void }).refreshTextModelOptions();
-		expect(select.value).toBe("");
-		expect(optionValuesOf(select)).toEqual(["", "gpt-4o-mini", "gpt-4o-mini", "catalog-a"]);
+		expect(select.value).toBe("catalog-a:batch");
+		expect(optionValuesOf(select)).toEqual(["", "catalog-a:batch", "gpt-4o-mini", "gpt-4o-mini", "catalog-a"]);
+		expect(select.children[1]?.disabled).toBe(true);
+		expect(select.children[1]?.classList.contains("open-agent-model-option-unavailable")).toBe(true);
+		expect(select.classList.contains("open-agent-model-select-unavailable")).toBe(true);
+	});
+
+	it("leaves a valid chat model selection enabled", () => {
+		const app = createMockApp();
+		const { deps } = createDeps({
+			id: "session-a",
+			model: "session-model",
+			textModel: "catalog-a",
+			selectedPackId: null,
+			lastClassicModel: "session-model",
+		});
+		deps.getSettings = () => ({ ...DEFAULT_SETTINGS, apiKey: "token", model: "gpt-4o-mini" });
+		const view = new ChatView({ app } as never, deps);
+		const select = new MockElement("select");
+		Object.assign(view as unknown as Record<string, unknown>, {
+			modelInputEl: select,
+			textModelCatalog: ["gpt-4o-mini", "catalog-a"],
+		});
+		(view as unknown as { refreshTextModelOptions(): void }).refreshTextModelOptions();
+		expect(select.value).toBe("catalog-a");
+		expect(select.children[1]?.disabled).toBe(false);
+		expect(select.children[1]?.classList.contains("open-agent-model-option-unavailable")).toBe(false);
+		expect(select.classList.contains("open-agent-model-select-unavailable")).toBe(false);
 	});
 
 	it("keeps a stored image model the catalog missed", () => {
@@ -1105,9 +1139,12 @@ describe("ChatView pack UI", () => {
 		(view as unknown as { refreshImageModelOptions(): void }).refreshImageModelOptions();
 		expect(imageSelect.value).toBe("gone-image");
 		expect(optionValuesOf(imageSelect)).toEqual(["", "gone-image", "img-a", "img-a"]);
+		expect(imageSelect.children[1]?.disabled).toBe(true);
+		expect(imageSelect.children[1]?.classList.contains("open-agent-model-option-unavailable")).toBe(true);
+		expect(imageSelect.classList.contains("open-agent-model-select-unavailable")).toBe(true);
 	});
 
-	it("still drops a stored image model the catalog knows cannot serve images", async () => {
+	it("marks a stored image model the catalog knows cannot serve images unavailable", async () => {
 		const app = createMockApp();
 		const { deps } = createDeps({
 			id: "session-a",
@@ -1136,8 +1173,11 @@ describe("ChatView pack UI", () => {
 		});
 		await (view as unknown as { populateModelDatalist(): Promise<void> }).populateModelDatalist();
 		(view as unknown as { refreshImageModelOptions(): void }).refreshImageModelOptions();
-		expect(imageSelect.value).toBe("");
-		expect(optionValuesOf(imageSelect)).toEqual(["", "img-only-id", "img-only-id"]);
+		expect(imageSelect.value).toBe("text-only-id");
+		expect(optionValuesOf(imageSelect)).toEqual(["", "text-only-id", "img-only-id", "img-only-id"]);
+		expect(imageSelect.children[1]?.disabled).toBe(true);
+		expect(imageSelect.children[1]?.classList.contains("open-agent-model-option-unavailable")).toBe(true);
+		expect(imageSelect.classList.contains("open-agent-model-select-unavailable")).toBe(true);
 	});
 
 	it("uses the stored image default for a request when the catalog missed it", () => {

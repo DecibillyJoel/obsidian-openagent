@@ -1,9 +1,9 @@
 import { App, Notice, PluginSettingTab, Setting } from "obsidian";
 import type OpenAgentPlugin from "./main";
 import { DEFAULT_CONSENT, type ConsentSettings } from "./consent/manager";
-import { oaBuildModelOptionGroups, oaCatalogWithCurrent, type ModelCategory, type ModelCategoryKind } from "./models/categories";
-import { oaPaintModelSelect, type ModelSelectPseudoOption } from "./models/selectOptions";
+import type { ModelCategory, ModelCategoryKind } from "./models/categories";
 import { oaNewCategoriesSectionState, renderModelCategoriesSection } from "./models/categoriesSection";
+import { renderModelRadioList, type ModelRadioListController } from "./models/modelPicker";
 import { loadPacks } from "./packs/loader";
 import type { AgentPack } from "./packs/types";
 import { oaFetchModelIds, oaModelEligibleOrUnknown } from "./provider";
@@ -19,6 +19,14 @@ import {
 import type { ConsentMode } from "./types";
 
 export type ProviderId = "openai-compatible";
+
+let modelPickerCounter = 0;
+
+function oaModelPickerRadioName(name: string): string {
+	modelPickerCounter += 1;
+	const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+	return `open-agent-model-picker-${slug || "model"}-${modelPickerCounter}`;
+}
 
 export interface PluginSettings {
 	provider: ProviderId;
@@ -198,7 +206,7 @@ export class OpenAgentSettingsTab extends PluginSettingTab {
 					.onChange(async (v) => {
 						this.plugin.settings.geminiApiKey = v;
 						await this.plugin.saveSettings();
-						// A key turns the model row into a dropdown, so repaint it now.
+						// A key turns the model row into a model list, so repaint it now.
 						if (geminiModelContainer) this.renderGeminiModelSetting(geminiModelContainer);
 					});
 				txt.inputEl.type = "password";
@@ -425,47 +433,18 @@ export class OpenAgentSettingsTab extends PluginSettingTab {
 			return;
 		}
 
-		let selectEl: HTMLSelectElement | null = null;
-		let catalog: string[] = [];
-
-		const paint = (): void => {
-			if (!selectEl) return;
-			const current = getValue();
-			const allModels = oaCatalogWithCurrent(catalog, current, (id) => oaModelEligibleOrUnknown(id, kind));
-			// A model the options do not hold is never selected for the user. The
-			// empty option stands in, so a fetch cannot save a substitute.
-			const kept = allModels.includes(current) ? current : "";
-			// The pseudo option carries the stored model, so the select holds one
-			// option even before a Fetch fills the catalog.
-			const pseudo: ModelSelectPseudoOption[] = kept
-				? [{ label: kept, value: kept }]
-				: [{ label: "— select a model —", value: "" }];
-			const groups =
-				allModels.length > 0
-					? oaBuildModelOptionGroups(allModels, this.plugin.settings.modelCategories, kind)
-					: [];
-			oaPaintModelSelect(selectEl, pseudo, groups);
-			selectEl.value = kept;
-		};
-		this.modelSelectPainters.push(paint);
+		let picker: ModelRadioListController | null = null;
 
 		new Setting(container)
 			.setName(name)
 			.setDesc(desc)
-			.addDropdown((drop) => {
-				selectEl = drop.selectEl;
-				paint();
-				drop.setValue(saved);
-				drop.onChange(async (v) => {
-					if (v) await onSave(v);
-				});
-			})
 			.addButton((btn) => {
 				btn.setButtonText("Fetch models").onClick(async () => {
 					btn.setButtonText("Fetching…").setDisabled(true);
 					const models = await oaFetchModelIds(getBaseUrl(), getApiKey(), kind);
 
 					if (models.length === 0) {
+						picker = null;
 						container.empty();
 						new Setting(container)
 							.setName(name)
@@ -486,17 +465,29 @@ export class OpenAgentSettingsTab extends PluginSettingTab {
 					}
 
 					btn.setButtonText("Fetch models").setDisabled(false);
-					catalog = models;
 					// Paint only. A fetch never saves a model, so it cannot switch the
 					// user to one they did not choose.
-					paint();
+					picker?.setCatalog(models);
 				});
 			});
+
+		picker = renderModelRadioList({
+			container,
+			radioName: oaModelPickerRadioName(name),
+			getCurrent: getValue,
+			getCategories: () => this.plugin.settings.modelCategories,
+			kind,
+			isEligible: (id) => oaModelEligibleOrUnknown(id, kind),
+			onSelect: async (value) => {
+				if (value) await onSave(value);
+			},
+		});
+		this.modelSelectPainters.push(() => picker?.repaint());
 	}
 
 	/**
 	 * Renders the Gemini model row. The list needs a Gemini key, so the row is a
-	 * text field until one is set, and a dropdown of text models after that.
+	 * text field until one is set, and a radio list of text models after that.
 	 */
 	private renderGeminiModelSetting(container: HTMLElement): void {
 		container.empty();
@@ -520,39 +511,12 @@ export class OpenAgentSettingsTab extends PluginSettingTab {
 			return;
 		}
 
-		let selectEl: HTMLSelectElement | null = null;
+		let picker: ModelRadioListController | null = null;
 		let noticeEl: HTMLParagraphElement | null = null;
-		let catalog: string[] = [];
-
-		const paint = (): void => {
-			if (!selectEl) return;
-			// Read the live model. A pick changes it, and a later fetch must not put
-			// the value the row was built with back on the control.
-			const current = storedModel();
-			// The stored model stays selectable even when the list does not hold it.
-			const all = oaCatalogWithCurrent(catalog, current, () => true);
-			const pseudo: ModelSelectPseudoOption[] = [{ label: current, value: current }];
-			const groups = [
-				{ label: "Gemini models", options: all.map((value) => ({ value, available: true })) },
-			];
-			oaPaintModelSelect(selectEl, pseudo, groups);
-			selectEl.value = current;
-		};
 
 		new Setting(container)
 			.setName("Gemini model")
 			.setDesc("Model name for the research tool.")
-			.addDropdown((drop) => {
-				selectEl = drop.selectEl;
-				paint();
-				drop.setValue(storedModel());
-				drop.onChange(async (v) => {
-					if (v) {
-						this.plugin.settings.geminiModel = v;
-						await this.plugin.saveSettings();
-					}
-				});
-			})
 			.addButton((btn) => {
 				btn.setButtonText("Fetch models").onClick(async () => {
 					btn.setButtonText("Fetching…").setDisabled(true);
@@ -568,10 +532,27 @@ export class OpenAgentSettingsTab extends PluginSettingTab {
 					// Paint only. A fetch never saves a model, so it cannot switch the
 					// user to one they did not choose.
 					noticeEl?.setText("");
-					catalog = models;
-					paint();
+					picker?.setCatalog(models);
 				});
 			});
+
+		picker = renderModelRadioList({
+			container,
+			radioName: oaModelPickerRadioName("Gemini model"),
+			getCurrent: storedModel,
+			getCategories: () => [],
+			kind: "text",
+			isEligible: () => true,
+			buildGroups: (catalog) => [
+				{ label: "Gemini models", options: catalog.map((value) => ({ value, available: true })) },
+			],
+			onSelect: async (value) => {
+				if (value) {
+					this.plugin.settings.geminiModel = value;
+					await this.plugin.saveSettings();
+				}
+			},
+		});
 	}
 
 	private consentDropdown(parent: HTMLElement, label: string, key: keyof ConsentSettings): void {

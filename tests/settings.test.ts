@@ -7,7 +7,7 @@ import {
 	oaOpenRouterSearchSettings,
 	type PluginSettings,
 } from "../src/settings";
-import { oaSanitizeModelCategories } from "../src/models/categories";
+import { oaSanitizeModelCategories, type ModelCategory } from "../src/models/categories";
 import { MockElement, createMockApp, requestUrlMock, settingControls } from "./setup";
 
 describe("isConfigured", () => {
@@ -48,11 +48,60 @@ const IMAGE_CATALOG_REPLY = JSON.stringify({
 	],
 });
 
+function findByClass(root: MockElement, className: string): MockElement[] {
+	const out: MockElement[] = [];
+	if (root.classList.contains(className)) out.push(root);
+	for (const child of root.children) out.push(...findByClass(child, className));
+	return out;
+}
+
+function pickerRows(container: MockElement): MockElement[] {
+	return findByClass(container, "open-agent-model-picker-row");
+}
+
+function rowRadio(row: MockElement): MockElement {
+	const radio = row.children.find((child) => child.tagName === "input");
+	if (!radio) throw new Error("the model row has no radio input");
+	return radio;
+}
+
+function rowLabel(row: MockElement): string {
+	return findByClass(row, "open-agent-category-row-label")[0]?.textContent ?? "";
+}
+
+function rowValues(container: MockElement): string[] {
+	return pickerRows(container).map((row) => rowLabel(row));
+}
+
+function rowFor(container: MockElement, value: string): MockElement | undefined {
+	return pickerRows(container).find((row) => rowRadio(row).value === value);
+}
+
+function groupLabelsOf(container: MockElement): string[] {
+	return findByClass(container, "open-agent-model-picker-group").map((group) => {
+		const name = findByClass(group, "open-agent-category-name")[0];
+		return name?.textContent ?? "";
+	});
+}
+
+async function flush(): Promise<void> {
+	for (let i = 0; i < 20; i++) await Promise.resolve();
+}
+
+async function chooseRow(container: MockElement, value: string): Promise<void> {
+	const row = rowFor(container, value);
+	if (!row) throw new Error(`no model row for ${value}`);
+	const radio = rowRadio(row);
+	radio.checked = true;
+	radio.fire("change");
+	await flush();
+}
+
 /**
  * Renders the "Image generation model" setting of the settings tab for a stored
- * value, and returns the select the setting painted.
+ * value, and returns the container the picker painted into.
  */
-function renderImageModelSetting(stored: string): MockElement {
+function renderImageModelSetting(stored: string): { container: MockElement; settings: PluginSettings } {
 	const settings: PluginSettings = {
 		...DEFAULT_SETTINGS,
 		baseUrl: "https://example.test/v1",
@@ -79,16 +128,16 @@ function renderImageModelSetting(stored: string): MockElement {
 		container,
 		"Image generation model",
 		"",
-		() => stored,
-		async () => undefined,
+		() => settings.imageModel,
+		async (value) => {
+			settings.imageModel = value;
+		},
 		() => settings.baseUrl,
 		() => settings.apiKey,
 		"image",
 	);
 
-	const select = settingControls.at(-1)?.select;
-	if (!select) throw new Error("the model setting did not render a dropdown");
-	return select;
+	return { container, settings };
 }
 
 /** Answers the endpoint with the image catalog, then clicks the setting's Fetch button. */
@@ -99,46 +148,30 @@ async function clickFetch(catalogReply: string = IMAGE_CATALOG_REPLY): Promise<v
 	await handler();
 }
 
-/** The pseudo options the select owns, above the painted groups. */
-function topLevelOptionValuesOf(select: MockElement): string[] {
-	return select.children
-		.filter((child) => child.tagName === "option")
-		.map((option) => option.value);
-}
-
-/** Every option the select holds, the pseudo options and the painted groups. */
-function allOptionValuesOf(select: MockElement): string[] {
-	return select.children.flatMap((child) =>
-		child.tagName === "optgroup" ? child.children.map((option) => option.value) : [child.value],
-	);
-}
-
-/** The options inside the painted groups, without the pseudo options above them. */
-function optgroupValuesOf(select: MockElement): string[] {
-	return select.children
-		.filter((child) => child.tagName === "optgroup")
-		.flatMap((group) => group.children.map((option) => option.value));
-}
-
 /** A text catalog answer. An id with no architecture carries no known kind. */
 function textCatalogReply(ids: string[]): string {
 	return JSON.stringify({ data: ids.map((id) => ({ id })) });
 }
 
 /**
- * Renders the "Model" setting for a stored value and returns the select it
- * painted. `saved` collects every value the setting persists.
+ * Renders the "Model" setting for a stored value and returns the container the
+ * picker painted into. `saved` collects every value the setting persists.
  */
-function renderModelSettingWithCatalog(stored: string): { select: MockElement; saved: string[] } {
+function renderModelSettingWithCatalog(
+	stored: string,
+	categories: ModelCategory[] = [],
+): { container: MockElement; saved: string[] } {
 	const settings: PluginSettings = {
 		...DEFAULT_SETTINGS,
 		baseUrl: "https://example.test/v1",
 		apiKey: "token",
 		model: stored,
+		modelCategories: categories,
 	};
 	const saved: string[] = [];
 	const plugin = { settings, saveSettings: async () => undefined, manifest: { dir: "test" } };
 	const tab = new OpenAgentSettingsTab(createMockApp() as never, plugin as never);
+	const container = new MockElement("div");
 
 	const call = tab as unknown as {
 		renderModelSetting(
@@ -153,7 +186,7 @@ function renderModelSettingWithCatalog(stored: string): { select: MockElement; s
 		): void;
 	};
 	call.renderModelSetting(
-		new MockElement("div"),
+		container,
 		"Model",
 		"",
 		() => settings.model,
@@ -166,76 +199,145 @@ function renderModelSettingWithCatalog(stored: string): { select: MockElement; s
 		"text",
 	);
 
-	const select = settingControls.at(-1)?.select;
-	if (!select) throw new Error("the model setting did not render a dropdown");
-	return { select, saved };
+	return { container, saved };
 }
 
-describe("model dropdowns in settings", () => {
+describe("model radio lists in settings", () => {
 	beforeEach(() => {
 		settingControls.length = 0;
-	});
-
-	it("drops a stored image model the catalog knows cannot serve images", async () => {
-		const select = renderImageModelSetting("text-only-id");
-		await clickFetch();
-		expect(select.value).toBe("");
-		expect(optgroupValuesOf(select)).toEqual(["img-only-id"]);
-	});
-
-	it("drops a stored batch image model", async () => {
-		const select = renderImageModelSetting("img-a:batch");
-		await clickFetch();
-		expect(select.value).toBe("");
-		expect(optgroupValuesOf(select)).toEqual(["img-only-id"]);
-	});
-
-	it("keeps a stored image model the catalog missed", async () => {
-		const select = renderImageModelSetting("gone-image");
-		await clickFetch();
-		expect(select.value).toBe("gone-image");
-		expect(optgroupValuesOf(select)).toEqual(["gone-image", "img-only-id"]);
 	});
 
 	it("offers the stored model before a Fetch fills the catalog", () => {
-		const { select } = renderModelSettingWithCatalog("b");
-		expect(topLevelOptionValuesOf(select)).toEqual(["b"]);
-		expect(allOptionValuesOf(select)).toContain("b");
-		expect(select.value).toBe("b");
-	});
-});
-
-describe("fetching a model catalog in settings", () => {
-	beforeEach(() => {
-		settingControls.length = 0;
+		const { container } = renderModelSettingWithCatalog("b");
+		expect(rowValues(container)).toEqual(["b"]);
+		const row = rowFor(container, "b");
+		if (!row) throw new Error("the stored model row is missing");
+		expect(rowRadio(row).checked).toBe(true);
+		expect(row.classList.contains("open-agent-model-option-unavailable")).toBe(false);
 	});
 
-	it("does not choose a model when the stored value is empty", async () => {
-		const { select, saved } = renderModelSettingWithCatalog("");
+	it("groups options by category and then the full list", async () => {
+		const categories: ModelCategory[] = [
+			{ id: "c1", name: "Favourites", kind: "text", models: ["a", "gone"] },
+			{ id: "c2", name: "Pictures", kind: "image", models: ["a"] },
+		];
+		const { container, saved } = renderModelSettingWithCatalog("a", categories);
 		await clickFetch(textCatalogReply(["a", "b"]));
-		expect(select.value).toBe("");
+		expect(groupLabelsOf(container)).toEqual(["Favourites", "All models"]);
+		expect(rowValues(container)).toEqual(["a", "gone", "a", "b"]);
+		const gone = rowFor(container, "gone");
+		if (!gone) throw new Error("the unavailable category row is missing");
+		expect(gone.classList.contains("open-agent-model-option-unavailable")).toBe(true);
+		expect(rowRadio(gone).disabled).toBe(true);
 		expect(saved).toEqual([]);
 	});
 
-	it("keeps the stored model when the catalog holds it", async () => {
-		const { select, saved } = renderModelSettingWithCatalog("b");
+	it("saves the chosen radio model and keeps it selected", async () => {
+		const { container, saved } = renderModelSettingWithCatalog("a");
 		await clickFetch(textCatalogReply(["a", "b"]));
-		expect(select.value).toBe("b");
+		await chooseRow(container, "b");
+		expect(saved).toEqual(["b"]);
+		const selected = rowFor(container, "b");
+		const old = rowFor(container, "a");
+		if (!selected || !old) throw new Error("a model row is missing");
+		expect(rowRadio(selected).checked).toBe(true);
+		expect(rowRadio(old).checked).toBe(false);
+	});
+
+	it("filters the model rows", async () => {
+		const { container } = renderModelSettingWithCatalog("a");
+		await clickFetch(textCatalogReply(["a", "b"]));
+		const filter = findByClass(container, "open-agent-category-filter")[0];
+		filter.value = "a";
+		filter.fire("change");
+		const hidden = pickerRows(container).filter((row) =>
+			row.classList.contains("open-agent-category-row-hidden"),
+		);
+		expect(hidden.map(rowLabel)).toEqual(["b"]);
+	});
+
+	it("keeps a stored model the catalog missed visible and unavailable", async () => {
+		const { container, saved } = renderModelSettingWithCatalog("gone");
+		await clickFetch(textCatalogReply(["a", "b"]));
+		const row = rowFor(container, "gone");
+		if (!row) throw new Error("the stale model row is missing");
+		expect(row.classList.contains("open-agent-model-option-unavailable")).toBe(true);
+		expect(rowRadio(row).checked).toBe(true);
+		expect(rowRadio(row).disabled).toBe(true);
+		expect(saved).toEqual([]);
+	});
+
+	it("does not choose a model when the stored value is empty", async () => {
+		const { container, saved } = renderModelSettingWithCatalog("");
+		await clickFetch(textCatalogReply(["a", "b"]));
+		const placeholder = rowFor(container, "");
+		if (!placeholder) throw new Error("the placeholder row is missing");
+		expect(rowRadio(placeholder).checked).toBe(true);
+		expect(rowRadio(placeholder).disabled).toBe(true);
+		const a = rowFor(container, "a");
+		if (!a) throw new Error("a model row is missing");
+		expect(rowRadio(a).checked).toBe(false);
 		expect(saved).toEqual([]);
 	});
 
 	it("keeps a stored model the catalog missed and does not persist it", async () => {
-		const { select, saved } = renderModelSettingWithCatalog("gone");
+		const { container, saved } = renderModelSettingWithCatalog("gone");
 		await clickFetch(textCatalogReply(["a", "b"]));
-		expect(select.value).toBe("gone");
+		const row = rowFor(container, "gone");
+		if (!row) throw new Error("the stale model row is missing");
+		expect(rowRadio(row).checked).toBe(true);
 		expect(saved).toEqual([]);
 	});
 
 	it("does not persist the stored model when Fetch returns a different catalog", async () => {
-		const { select, saved } = renderModelSettingWithCatalog("b");
+		const { container, saved } = renderModelSettingWithCatalog("b");
 		await clickFetch(textCatalogReply(["x", "y"]));
-		expect(select.value).toBe("b");
+		const row = rowFor(container, "b");
+		if (!row) throw new Error("the stale model row is missing");
+		expect(rowRadio(row).checked).toBe(true);
+		expect(row.classList.contains("open-agent-model-option-unavailable")).toBe(true);
 		expect(saved).toEqual([]);
+	});
+
+	it("falls back to a text input and notice when the fetch returns no models", async () => {
+		const { container, saved } = renderModelSettingWithCatalog("b");
+		await clickFetch(textCatalogReply([]));
+		expect(pickerRows(container)).toEqual([]);
+		const notice = container.children.find((child) => child.tagName === "p");
+		expect(notice?.textContent).toBe("Could not fetch models — check URL and API key.");
+		expect(settingControls.at(-1)?.textInputs).toBe(1);
+		expect(saved).toEqual([]);
+	});
+
+	it("keeps a stored image model the catalog cannot serve visible and unavailable", async () => {
+		const { container, settings } = renderImageModelSetting("text-only-id");
+		await clickFetch();
+		const row = rowFor(container, "text-only-id");
+		if (!row) throw new Error("the stale image model row is missing");
+		expect(row.classList.contains("open-agent-model-option-unavailable")).toBe(true);
+		expect(rowRadio(row).checked).toBe(true);
+		expect(rowRadio(row).disabled).toBe(true);
+		expect(settings.imageModel).toBe("text-only-id");
+	});
+
+	it("keeps a stored batch image model visible and unavailable", async () => {
+		const { container, settings } = renderImageModelSetting("img-a:batch");
+		await clickFetch();
+		const row = rowFor(container, "img-a:batch");
+		if (!row) throw new Error("the stale batch row is missing");
+		expect(row.classList.contains("open-agent-model-option-unavailable")).toBe(true);
+		expect(rowRadio(row).checked).toBe(true);
+		expect(settings.imageModel).toBe("img-a:batch");
+	});
+
+	it("keeps a stored image model the catalog missed", async () => {
+		const { container, settings } = renderImageModelSetting("gone-image");
+		await clickFetch();
+		const row = rowFor(container, "gone-image");
+		if (!row) throw new Error("the stale image row is missing");
+		expect(rowRadio(row).checked).toBe(true);
+		expect(row.classList.contains("open-agent-model-option-unavailable")).toBe(true);
+		expect(settings.imageModel).toBe("gone-image");
 	});
 });
 
@@ -247,7 +349,12 @@ describe("fetching a model catalog in settings", () => {
 function renderGeminiModelSetting(
 	stored: string,
 	key: string,
-): { select: MockElement; textInputs: number; notice(): MockElement | undefined; settings: PluginSettings } {
+): {
+	container: MockElement;
+	textInputs: number;
+	notice(): MockElement | undefined;
+	settings: PluginSettings;
+} {
 	const settings: PluginSettings = { ...DEFAULT_SETTINGS, geminiApiKey: key, geminiModel: stored };
 	const plugin = { settings, saveSettings: async () => undefined, manifest: { dir: "test" } };
 	const tab = new OpenAgentSettingsTab(createMockApp() as never, plugin as never);
@@ -256,7 +363,7 @@ function renderGeminiModelSetting(
 	call.renderGeminiModelSetting(container);
 	const controls = settingControls.at(-1);
 	return {
-		select: controls?.select ?? new MockElement("select"),
+		container,
 		textInputs: controls?.textInputs ?? 0,
 		notice: () => container.children.find((child) => child.tagName === "p"),
 		settings,
@@ -277,7 +384,7 @@ function geminiModelsReply(ids: string[]): string {
 	});
 }
 
-describe("Gemini model dropdown in settings", () => {
+describe("Gemini model radio list in settings", () => {
 	beforeEach(() => {
 		settingControls.length = 0;
 	});
@@ -285,18 +392,23 @@ describe("Gemini model dropdown in settings", () => {
 	it("shows a text field while no Gemini key is set", () => {
 		const row = renderGeminiModelSetting("gemini-2.5-flash", "");
 		expect(row.textInputs).toBe(1);
-		expect(row.select.children).toEqual([]);
+		expect(pickerRows(row.container)).toEqual([]);
 	});
 
-	it("shows a dropdown once a Gemini key is set", () => {
+	it("shows the radio list once a Gemini key is set", () => {
 		const row = renderGeminiModelSetting("gemini-3.8-flash", "gem-key");
 		expect(row.textInputs).toBe(0);
-		expect(topLevelOptionValuesOf(row.select)).toEqual(["gemini-3.8-flash"]);
+		expect(rowValues(row.container)).toEqual(["gemini-3.8-flash"]);
+		const stored = rowFor(row.container, "gemini-3.8-flash");
+		if (!stored) throw new Error("the stored Gemini row is missing");
+		expect(rowRadio(stored).checked).toBe(true);
 	});
 
 	it("offers the default model when the stored model is blank", () => {
 		const row = renderGeminiModelSetting("", "gem-key");
-		expect(row.select.value).toBe(DEFAULT_SETTINGS.geminiModel);
+		const stored = rowFor(row.container, DEFAULT_SETTINGS.geminiModel);
+		if (!stored) throw new Error("the default Gemini row is missing");
+		expect(rowRadio(stored).checked).toBe(true);
 		expect(DEFAULT_SETTINGS.geminiModel).toBe("gemini-flash-latest");
 	});
 
@@ -307,16 +419,22 @@ describe("Gemini model dropdown in settings", () => {
 			text: geminiModelsReply(["gemini-2.5-pro", "gemini-3.8-flash"]),
 		});
 		await clickGeminiFetch();
-		expect(row.select.value).toBe("gemini-2.5-pro");
-		expect(optgroupValuesOf(row.select)).toEqual(["gemini-2.5-pro", "gemini-3.8-flash"]);
+		const stored = rowFor(row.container, "gemini-2.5-pro");
+		if (!stored) throw new Error("the stored Gemini row is missing");
+		expect(rowRadio(stored).checked).toBe(true);
+		expect(rowValues(row.container)).toEqual(["gemini-2.5-pro", "gemini-3.8-flash"]);
 	});
 
 	it("keeps a stored model the list missed and does not save it", async () => {
 		const row = renderGeminiModelSetting("gemini-9.9-gone", "gem-key");
 		requestUrlMock.mockResolvedValue({ status: 200, text: geminiModelsReply(["gemini-3.8-flash"]) });
 		await clickGeminiFetch();
-		expect(row.select.value).toBe("gemini-9.9-gone");
-		expect(optgroupValuesOf(row.select)).toEqual(["gemini-9.9-gone", "gemini-3.8-flash"]);
+		const stored = rowFor(row.container, "gemini-9.9-gone");
+		if (!stored) throw new Error("the stale Gemini row is missing");
+		expect(rowRadio(stored).checked).toBe(true);
+		expect(stored.classList.contains("open-agent-model-option-unavailable")).toBe(true);
+		expect(rowRadio(stored).disabled).toBe(true);
+		expect(rowValues(row.container)).toEqual(["gemini-9.9-gone", "gemini-3.8-flash"]);
 		expect(row.settings.geminiModel).toBe("gemini-9.9-gone");
 	});
 
@@ -325,7 +443,9 @@ describe("Gemini model dropdown in settings", () => {
 		requestUrlMock.mockResolvedValue({ status: 401, text: "{}" });
 		await clickGeminiFetch();
 		expect(row.notice()?.textContent).toBe("Could not fetch Gemini models — check the API key.");
-		expect(row.select.value).toBe("gemini-2.5-flash");
+		const stored = rowFor(row.container, "gemini-2.5-flash");
+		if (!stored) throw new Error("the stored Gemini row is missing");
+		expect(rowRadio(stored).checked).toBe(true);
 	});
 
 	it("creates the notice only after a failed fetch", async () => {
@@ -349,13 +469,13 @@ describe("Gemini model dropdown in settings", () => {
 		});
 		await clickGeminiFetch();
 
-		const pick = settingControls.at(-1)?.dropdownHandlers[0];
-		if (!pick) throw new Error("the Gemini model row did not render a dropdown");
-		await pick("gemini-3.8-flash");
+		await chooseRow(row.container, "gemini-3.8-flash");
 		expect(row.settings.geminiModel).toBe("gemini-3.8-flash");
 
 		await clickGeminiFetch();
-		expect(row.select.value).toBe("gemini-3.8-flash");
+		const picked = rowFor(row.container, "gemini-3.8-flash");
+		if (!picked) throw new Error("the picked Gemini row is missing");
+		expect(rowRadio(picked).checked).toBe(true);
 	});
 
 	it("clears the notice on a later success", async () => {
@@ -365,10 +485,12 @@ describe("Gemini model dropdown in settings", () => {
 		requestUrlMock.mockResolvedValue({ status: 200, text: geminiModelsReply(["gemini-3.8-flash"]) });
 		await clickGeminiFetch();
 		expect(row.notice()?.textContent).toBe("");
-		expect(optgroupValuesOf(row.select)).toEqual(["gemini-2.5-flash", "gemini-3.8-flash"]);
+		expect(rowValues(row.container)).toEqual(["gemini-2.5-flash", "gemini-3.8-flash"]);
+		const stale = rowFor(row.container, "gemini-2.5-flash");
+		if (!stale) throw new Error("the stale Gemini row is missing");
+		expect(stale.classList.contains("open-agent-model-option-unavailable")).toBe(true);
 	});
 });
-
 
 describe("web research provider settings", () => {
 	it("defaults the Exa key to an empty string", () => {

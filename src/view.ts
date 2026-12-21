@@ -596,29 +596,47 @@ export class ChatView extends ItemView {
 		return candidate && candidate !== settings.model?.trim() ? candidate : "";
 	}
 
+	private paintSessionModelSelect(
+		select: HTMLSelectElement,
+		catalog: string[],
+		kind: "text" | "image",
+		selected: string,
+		global: string,
+		settings: PluginSettings,
+	): void {
+		const catalogLoaded = catalog.length > 0;
+		const isStale = (id: string): boolean => {
+			if (!id) return false;
+			if (!oaModelEligibleOrUnknown(id, kind)) return true;
+			return catalogLoaded && !catalog.includes(id);
+		};
+		const selectedStale = isStale(selected);
+		const globalStale = isStale(global);
+		const pseudo: ModelSelectPseudoOption[] = [
+			{
+				label: global ? `Default: ${global}` : "Default: not configured",
+				value: "",
+				available: !globalStale,
+			},
+		];
+		if (selected) pseudo.push({ label: selected, value: selected, available: !selectedStale });
+		if (global && global !== selected) {
+			pseudo.push({ label: global, value: global, available: !globalStale });
+		}
+		oaPaintModelSelect(select, pseudo, oaBuildModelOptionGroups(catalog, settings.modelCategories, kind));
+		select.value = selected;
+		const selectedIsStale = selected ? selectedStale : globalStale;
+		select.classList.toggle("open-agent-model-select-unavailable", selectedIsStale);
+	}
+
 	private refreshTextModelOptions(
 		session: SessionMeta = this.deps.sessionStore.getActive(),
 		settings: PluginSettings = this.deps.getSettings(),
 	): void {
 		if (!this.modelInputEl) return;
-		let selected = this.getSessionTextOverride(session, settings);
-		let global = settings.model?.trim() ?? "";
-		if (this.textModelCatalog.length > 0) {
-			// Keep a stored model the fetch missed, the way the settings dropdown does.
-			if (!this.textModelCatalog.includes(selected) && !oaModelEligibleOrUnknown(selected, "text")) selected = "";
-			if (!this.textModelCatalog.includes(global) && !oaModelEligibleOrUnknown(global, "text")) global = "";
-		}
-		const pseudo: ModelSelectPseudoOption[] = [
-			{ label: global ? `Default: ${global}` : "Default: not configured", value: "" },
-		];
-		if (selected) pseudo.push({ label: selected, value: selected });
-		if (global && global !== selected) pseudo.push({ label: global, value: global });
-		oaPaintModelSelect(
-			this.modelInputEl,
-			pseudo,
-			oaBuildModelOptionGroups(this.textModelCatalog, settings.modelCategories, "text"),
-		);
-		this.modelInputEl.value = selected;
+		const selected = this.getSessionTextOverride(session, settings);
+		const global = settings.model?.trim() ?? "";
+		this.paintSessionModelSelect(this.modelInputEl, this.textModelCatalog, "text", selected, global, settings);
 	}
 
 	private async handleImageModelChange(): Promise<void> {
@@ -632,24 +650,9 @@ export class ChatView extends ItemView {
 		settings: PluginSettings = this.deps.getSettings(),
 	): void {
 		if (!this.imageModelInputEl) return;
-		let selected = session.imageModel?.trim() ?? "";
-		let global = settings.imageModel?.trim() ?? "";
-		if (this.imageModelCatalog.length > 0) {
-			// Keep a stored model the fetch missed, the way the text chooser does.
-			if (!this.imageModelCatalog.includes(selected) && !oaModelEligibleOrUnknown(selected, "image")) selected = "";
-			if (!this.imageModelCatalog.includes(global) && !oaModelEligibleOrUnknown(global, "image")) global = "";
-		}
-		const pseudo: ModelSelectPseudoOption[] = [
-			{ label: global ? `Default: ${global}` : "Default: not configured", value: "" },
-		];
-		if (selected) pseudo.push({ label: selected, value: selected });
-		if (global && global !== selected) pseudo.push({ label: global, value: global });
-		oaPaintModelSelect(
-			this.imageModelInputEl,
-			pseudo,
-			oaBuildModelOptionGroups(this.imageModelCatalog, settings.modelCategories, "image"),
-		);
-		this.imageModelInputEl.value = selected;
+		const selected = session.imageModel?.trim() ?? "";
+		const global = settings.imageModel?.trim() ?? "";
+		this.paintSessionModelSelect(this.imageModelInputEl, this.imageModelCatalog, "image", selected, global, settings);
 	}
 
 	/**
