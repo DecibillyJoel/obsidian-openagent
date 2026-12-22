@@ -40,17 +40,22 @@
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^20.11.0",
-    "@typescript-eslint/eslint-plugin": "^7.0.0",
-    "@typescript-eslint/parser": "^7.0.0",
+    "@typescript-eslint/eslint-plugin": "^8.77.0",
+    "@typescript-eslint/parser": "^8.77.0",
     "@vitest/coverage-v8": "^4.1.6",
-    "esbuild": "^0.20.0",
+    "esbuild": "^0.28.2",
     "eslint": "^8.57.0",
     "obsidian": "latest",
-    "tsx": "^4.21.0",
+    "tsx": "^4.23.16",
     "typescript": "^5.4.0",
-    "vitest": "^4.1.6"
+    "vitest": "^4.1.12"
   },
   "dependencies": {
     "ajv": "^8.20.0"
+  },
+  "overrides": {
+    "cross-spawn": "^7.1.2",
+    "moment": "^2.31.0",
+    "semver": "^7.8.6"
   }
 }
