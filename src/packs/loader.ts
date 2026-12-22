@@ -3,7 +3,7 @@ import type { App } from "obsidian";
 import groundedResearchDefault from "./defaults/grounded-research.json";
 import { agentPackSchema, type AgentPack } from "./types";
 
-const ajv = new Ajv({ allErrors: true, strict: false });
+const ajv = new Ajv({ strict: false });
 
 export class PackValidationError extends Error {
 	constructor(message: string) {

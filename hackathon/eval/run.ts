@@ -171,7 +171,7 @@ interface LiveQueryRun {
 
 type EvalProviderFactory = (config: OpenAICompatibleConfig, agentId: string, pack: AgentPack) => ModelProvider;
 
-const ajv = new Ajv({ allErrors: true, strict: false });
+const ajv = new Ajv({ strict: false });
 const fixtureValidator = ajv.compile<EvalFixtures>({
 	type: "object",
 	properties: {

@@ -30,8 +30,24 @@ export function oaSanitizeImagePrompt(prompt: string, names: string[]): string {
 		const base = name.replace(/^.*[\\/]/, "");
 		for (const candidate of [name, base]) {
 			if (candidate.length < OA_MIN_REFERENCE_NAME_LENGTH) continue;
-			result = result.replace(new RegExp(oaEscapeRegExp(candidate), "gi"), oaOrdinalImageLabel(index));
+			result = replaceAllCaseInsensitive(result, candidate, oaOrdinalImageLabel(index));
 		}
 	});
 	return result;
+}
+
+function replaceAllCaseInsensitive(text: string, needle: string, replacement: string): string {
+	const lowerNeedle = needle.toLowerCase();
+	let result = "";
+	let index = 0;
+	while (index <= text.length - needle.length) {
+		if (text.slice(index, index + needle.length).toLowerCase() === lowerNeedle) {
+			result += replacement;
+			index += needle.length;
+		} else {
+			result += text[index];
+			index += 1;
+		}
+	}
+	return result + text.slice(index);
 }

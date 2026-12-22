@@ -90,6 +90,8 @@ function validateProp(value: unknown, schema: JsonSchemaProperty, path: string):
 		if (schema.pattern !== undefined) {
 			let re: RegExp | undefined = undefined;
 			try {
+				// The pattern comes from the local tool schema, not from user input.
+				// nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp
 				re = new RegExp(schema.pattern);
 			} catch {
 				re = undefined;

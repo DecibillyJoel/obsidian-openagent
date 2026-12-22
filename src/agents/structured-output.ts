@@ -7,7 +7,7 @@ import type {
 	StructuredOutputResult,
 } from "./types";
 
-const ajv = new Ajv({ allErrors: true, strict: false });
+const ajv = new Ajv({ strict: false });
 
 export async function runStructuredStep<TValue>(
 	opts: RunStructuredStepOptions<TValue>,

@@ -69,29 +69,77 @@ export function listTool(app: App) {
 	});
 }
 
-function globToRegex(glob: string): RegExp {
-	let re = "^";
+type GlobToken =
+	| { type: "globstarDir" }
+	| { type: "globstar" }
+	| { type: "star" }
+	| { type: "question" }
+	| { type: "literal"; value: string };
+
+function tokenizeGlob(glob: string): GlobToken[] {
+	const tokens: GlobToken[] = [];
 	for (let i = 0; i < glob.length; i++) {
 		const c = glob[i];
 		const next = glob[i + 1];
 		if (c === "*" && next === "*" && glob[i + 2] === "/") {
-			re += "(?:.*/)?";
+			tokens.push({ type: "globstarDir" });
 			i += 2;
 		} else if (c === "*" && next === "*") {
-			re += ".*";
+			tokens.push({ type: "globstar" });
 			i++;
 		} else if (c === "*") {
-			re += "[^/]*";
+			tokens.push({ type: "star" });
 		} else if (c === "?") {
-			re += "[^/]";
-		} else if (".+()|^$\\[]{}".includes(c)) {
-			re += "\\" + c;
+			tokens.push({ type: "question" });
 		} else {
-			re += c;
+			tokens.push({ type: "literal", value: c });
 		}
 	}
-	re += "$";
-	return new RegExp(re);
+	return tokens;
+}
+
+function globToRegex(glob: string): { test(path: string): boolean } {
+	const tokens = tokenizeGlob(glob);
+	return {
+		test(path: string): boolean {
+			const memo = new Map<number, boolean>();
+			const width = path.length + 1;
+			const match = (ti: number, pi: number): boolean => {
+				const key = ti * width + pi;
+				const cached = memo.get(key);
+				if (cached !== undefined) return cached;
+				let result = false;
+				if (ti === tokens.length) {
+					result = pi === path.length;
+				} else {
+					const token = tokens[ti];
+					if (token.type === "globstarDir") {
+						if (match(ti + 1, pi)) {
+							result = true;
+						} else {
+							for (let k = pi; k < path.length; k++) {
+								if (path[k] === "/" && match(ti + 1, k + 1)) {
+									result = true;
+									break;
+								}
+							}
+						}
+					} else if (token.type === "globstar") {
+						result = match(ti + 1, pi) || (pi < path.length && match(ti, pi + 1));
+					} else if (token.type === "star") {
+						result = match(ti + 1, pi) || (pi < path.length && path[pi] !== "/" && match(ti, pi + 1));
+					} else if (token.type === "question") {
+						result = pi < path.length && path[pi] !== "/" && match(ti + 1, pi + 1);
+					} else {
+						result = pi < path.length && path[pi] === token.value && match(ti + 1, pi + 1);
+					}
+				}
+				memo.set(key, result);
+				return result;
+			};
+			return match(0, 0);
+		},
+	};
 }
 
 export { globToRegex };
