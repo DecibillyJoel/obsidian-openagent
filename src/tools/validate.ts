@@ -8,6 +8,12 @@ export function validateArgs(args: unknown, schema: JsonSchema): ValidationResul
 	}
 	const obj = args as Record<string, unknown>;
 
+	if (obj.__parse_error === true) {
+		const raw = typeof obj.raw === "string" ? obj.raw : "";
+		const snippet = raw.length > 200 ? `${raw.slice(0, 200)}...` : raw;
+		return { ok: false, error: `tool arguments were not valid JSON: ${snippet}` };
+	}
+
 	for (const key of schema.required ?? []) {
 		if (!(key in obj)) return { ok: false, error: `missing required field '${key}'` };
 	}

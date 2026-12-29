@@ -12,7 +12,7 @@ import {
 	type StreamOptions,
 } from "./types";
 import type { OpenAICompatibleConfig } from "./provider-config";
-import { oaStreamChatDeltas } from "./streaming/chat-stream";
+import { oaParseArguments, oaStreamChatDeltas } from "./streaming/chat-stream";
 import { oaReasoningDetailText, oaSplitThinking } from "./streaming/reasoning";
 
 interface ToolCallBuffer {
@@ -228,13 +228,7 @@ function mapFinishReason(reason: string | undefined): "stop" | "tool_calls" | "l
 }
 
 function parseAssembled(buf: ToolCallBuffer): AssembledToolCall {
-	let parsed: unknown;
-	try {
-		parsed = buf.args.length > 0 ? JSON.parse(buf.args) : {};
-	} catch {
-		parsed = { __parse_error: true, raw: buf.args };
-	}
-	return { id: buf.id, name: buf.name, arguments: parsed, rawArguments: buf.args };
+	return { id: buf.id, name: buf.name, arguments: oaParseArguments(buf.args), rawArguments: buf.args };
 }
 
 export function redactNetworkError(err: unknown, secrets: readonly string[] = []): string {

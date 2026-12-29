@@ -113,6 +113,30 @@ describe("ConsentManager request queue", () => {
 		expect(await first).toBe(false);
 		expect(await second).toBe(false);
 	});
+
+	it("cancels only the named session and leaves other sessions pending", async () => {
+		const manager = askingManager();
+		const first = observe(manager.requestApproval(toolNamed("vault_write"), {}, "call-a", "session-1"));
+		const second = observe(manager.requestApproval(toolNamed("vault_delete"), {}, "call-b", "session-2"));
+		manager.cancelPendingConsent("session-1");
+		await flushMicrotasks();
+		expect(first.settled()).toBe(true);
+		expect(first.value()).toBe(false);
+		expect(second.settled()).toBe(false);
+		manager.resolveConsent("approve", "call-b");
+		await flushMicrotasks();
+		expect(second.settled()).toBe(true);
+		expect(second.value()).toBe(true);
+	});
+
+	it("cancels every session when no session id is given", async () => {
+		const manager = askingManager();
+		const first = manager.requestApproval(toolNamed("vault_write"), {}, "call-a", "session-1");
+		const second = manager.requestApproval(toolNamed("vault_delete"), {}, "call-b", "session-2");
+		manager.cancelPendingConsent();
+		expect(await first).toBe(false);
+		expect(await second).toBe(false);
+	});
 });
 
 describe("ConsentManager isRefused", () => {

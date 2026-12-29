@@ -23,7 +23,7 @@ import type {
 	ToolResult,
 } from "../types";
 
-const DEFAULT_MAX_STEPS = 8;
+const DEFAULT_MAX_STEPS = Number.POSITIVE_INFINITY;
 
 /** Detail text of the refusal that the consent mode "never" produces for a whole category. */
 export const OA_CATEGORY_REFUSED_DETAILS = "This tool category is set to never.";
@@ -61,6 +61,7 @@ export interface ExecuteAgentLoopOptions {
 	resolveToolImages?: ResolveToolImages;
 	getConversationImages?: GetConversationImages;
 	getImageModel?: GetImageModel;
+	sessionId?: string;
 }
 
 async function* executeAgentLoop(
@@ -75,7 +76,7 @@ async function* executeAgentLoop(
 	}
 	messages.push(...opts.messages);
 
-	const maxSteps = opts.maxSteps ?? definition.maxSteps ?? DEFAULT_MAX_STEPS;
+	const maxSteps = normalizeMaxSteps(opts.maxSteps ?? definition.maxSteps ?? DEFAULT_MAX_STEPS);
 	const toolsApi = bindTools(opts.tools, definition.toolAllowlist);
 	const useTools = toolsApi && toolsApi.toApiSpec().length > 0;
 
@@ -175,7 +176,7 @@ async function* executeAgentLoop(
 
 			if (toolDef.mutates && toolDef.requiresApproval !== false) {
 				yield { kind: "consent_requested", id: call.id, name: call.name };
-				const approved = await opts.consent.requestApproval(toolDef, validated.value, call.id);
+				const approved = await opts.consent.requestApproval(toolDef, validated.value, call.id, opts.sessionId);
 				if (!approved) {
 					const result: ToolResult = {
 						ok: false,
@@ -255,8 +256,17 @@ async function* executeAgentLoop(
 		}
 	}
 
-	yield { kind: "cap_hit" };
+	if (Number.isFinite(maxSteps)) {
+		yield { kind: "cap_hit" };
+	}
 	yield { kind: "done" };
+}
+
+function normalizeMaxSteps(value: number | undefined): number {
+	if (value === undefined) return Number.POSITIVE_INFINITY;
+	if (typeof value !== "number" || !Number.isFinite(value)) return Number.POSITIVE_INFINITY;
+	if (!Number.isInteger(value) || value <= 0) return Number.POSITIVE_INFINITY;
+	return value;
 }
 
 function bindTools(registry?: ToolRegistry, allowlist?: string[]): BoundTools | undefined {

@@ -3,16 +3,24 @@ import { defineTool, fail, ok } from "../define";
 import { EMPTY_FALLBACK_METADATA, oaParseMetadataFallback } from "./metadata-fallback";
 import { oaImageMimeFromTarget } from "../../images/attachments";
 import { PathError, safeVaultPath } from "./path-safe";
+import { oaFileSize, oaModifiedAt } from "./timestamps";
 
 interface Args {
 	path: string;
+}
+
+interface FolderChild {
+	path: string;
+	type: "file" | "folder";
+	size?: number;
+	modifiedAt?: string | null;
 }
 
 export function metadataTool(app: App) {
 	return defineTool<Args>({
 		name: "vault_metadata",
 		description:
-			"Get metadata for one file, or structural statistics for a folder. Image-file results include exact dimensions, exact reduced aspectRatio, nearestSupportedAspectRatio, and resolution tier. Text-file metadata falls back to parsing the current note when Obsidian's metadata cache is empty or incomplete. Folder results include immediate children plus recursive descendant file/folder counts and total bytes; image children include the same image metadata. Folder results do not return note frontmatter.",
+			"Get metadata for one file, or structural statistics for a folder. Image-file results include exact dimensions, exact reduced aspectRatio, nearestSupportedAspectRatio, and resolution tier. Text-file metadata falls back to parsing the current note when Obsidian's metadata cache is empty or incomplete. File results and file children include `size` and `modifiedAt`, the last-modified time in UTC ISO-8601 format (null when unavailable). Folder results include immediate children plus recursive descendant file/folder counts and total bytes; image children include the same image metadata. Folder results do not return note frontmatter.",
 		category: "vault_read",
 		mutates: false,
 		schema: {
@@ -51,10 +59,16 @@ export function metadataTool(app: App) {
 					}
 				};
 				walk(item);
-				const children: Array<{ path: string; type: "file" | "folder" }> = item.children.map((child) => ({
-					path: child.path,
-					type: child instanceof TFolder ? "folder" : "file",
-				}));
+				const children: FolderChild[] = item.children.map((child) =>
+					child instanceof TFile
+						? {
+								path: child.path,
+								type: "file",
+								size: oaFileSize(child),
+								modifiedAt: oaModifiedAt(child),
+							}
+						: { path: child.path, type: "folder" },
+				);
 				return ok({
 					path: p,
 					type: "folder",
@@ -67,7 +81,9 @@ export function metadataTool(app: App) {
 			if (!(item instanceof TFile)) return fail(`NotFound: ${p}`);
 
 			const mime = oaImageMimeFromTarget(item.path);
-			if (mime) return ok({ path: p, type: "file", mimeType: mime, size: item.stat?.size ?? 0 });
+			if (mime) {
+				return ok({ path: p, type: "file", mimeType: mime, size: oaFileSize(item), modifiedAt: oaModifiedAt(item) });
+			}
 
 			const cache = app.metadataCache.getFileCache(item);
 			let fallback = EMPTY_FALLBACK_METADATA;
@@ -90,6 +106,8 @@ export function metadataTool(app: App) {
 				headings: cacheHeadings.length > 0 ? cacheHeadings : fallback.headings,
 				outboundLinks: cacheLinks.length > 0 ? cacheLinks : fallback.outboundLinks,
 				embeds: cacheEmbeds.length > 0 ? cacheEmbeds : fallback.embeds,
+				size: oaFileSize(item),
+				modifiedAt: oaModifiedAt(item),
 			});
 		},
 	});

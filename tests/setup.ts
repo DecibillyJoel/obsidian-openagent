@@ -71,7 +71,9 @@ export class MockElement {
 	parentElement: MockElement | null = null;
 	children: MockElement[] = [];
 	classList = new MockClassList();
+	connected = true;
 	private readonly listeners = new Map<string, MockListener[]>();
+	readonly listenerOptions = new Map<string, unknown[]>();
 
 	constructor(tagName = "div", options?: { cls?: string; text?: string; attr?: Record<string, string> }) {
 		this.tagName = tagName;
@@ -82,6 +84,21 @@ export class MockElement {
 		}
 	}
 
+	get isConnected(): boolean {
+		return this.connected;
+	}
+
+	get childNodes(): MockElement[] {
+		return this.children;
+	}
+
+	get ownerDocument(): { createElement(tag: string): MockElement; activeElement: MockElement | null } {
+		return {
+			createElement: (tag: string) => new MockElement(tag),
+			activeElement: null,
+		};
+	}
+
 	createDiv(options?: { cls?: string; text?: string; attr?: Record<string, string> }): MockElement {
 		return this.createEl("div", options);
 	}
@@ -89,11 +106,54 @@ export class MockElement {
 	createEl(tagName: string, options?: { cls?: string; text?: string; attr?: Record<string, string> }): MockElement {
 		const child = new MockElement(tagName, options);
 		child.parentElement = this;
+		child.connected = this.connected;
 		this.children.push(child);
 		return child;
 	}
 
+	appendChild(child: MockElement): MockElement {
+		child.parentElement = this;
+		child.connected = this.connected;
+		this.children.push(child);
+		return child;
+	}
+
+	replaceChildren(...nodes: MockElement[]): void {
+		for (const child of this.children) {
+			child.parentElement = null;
+			child.connected = false;
+		}
+		this.children = [];
+		this.textContent = "";
+		for (const node of nodes) this.appendChild(node);
+	}
+
+	replaceWith(replacement: MockElement): void {
+		const parent = this.parentElement;
+		if (!parent) return;
+		const index = parent.children.indexOf(this);
+		if (index === -1) return;
+		replacement.parentElement = parent;
+		replacement.connected = parent.connected;
+		parent.children[index] = replacement;
+		this.parentElement = null;
+		this.connected = false;
+	}
+
+	remove(): void {
+		const parent = this.parentElement;
+		if (!parent) return;
+		const index = parent.children.indexOf(this);
+		if (index !== -1) parent.children.splice(index, 1);
+		this.parentElement = null;
+		this.connected = false;
+	}
+
 	empty(): void {
+		for (const child of this.children) {
+			child.parentElement = null;
+			child.connected = false;
+		}
 		this.children = [];
 		this.textContent = "";
 	}
@@ -119,10 +179,13 @@ export class MockElement {
 		if (name === "value") this.value = value;
 	}
 
-	addEventListener(type: string, listener: MockListener): void {
+	addEventListener(type: string, listener: MockListener, options?: unknown): void {
 		const listeners = this.listeners.get(type) ?? [];
 		listeners.push(listener);
 		this.listeners.set(type, listeners);
+		const registered = this.listenerOptions.get(type) ?? [];
+		registered.push(options);
+		this.listenerOptions.set(type, registered);
 	}
 
 	fire(type: string): void {
@@ -133,6 +196,25 @@ export class MockElement {
 
 	click(): void {
 		this.fire("click");
+	}
+
+	querySelectorAll(selector: string): MockElement[] {
+		const results: MockElement[] = [];
+		const classSelector = selector.startsWith(".") ? selector.slice(1) : null;
+		const matches = (element: MockElement): boolean => {
+			if (classSelector !== null) {
+				return element.classList.toString().split(/\s+/).includes(classSelector);
+			}
+			return element.tagName.toLowerCase() === selector.toLowerCase();
+		};
+		const walk = (element: MockElement): void => {
+			for (const child of element.children) {
+				if (matches(child)) results.push(child);
+				walk(child);
+			}
+		};
+		walk(this);
+		return results;
 	}
 
 	focus(): void {}
@@ -308,8 +390,39 @@ export class MockModal {
 	close(): void {}
 }
 
+export class MockComponent {
+	loaded = false;
+	unloaded = false;
+	children: MockComponent[] = [];
+
+	load(): void {
+		this.loaded = true;
+	}
+
+	onload(): void {}
+
+	unload(): void {
+		this.unloaded = true;
+		this.loaded = false;
+	}
+
+	onunload(): void {}
+
+	addChild(child: MockComponent): MockComponent {
+		this.children.push(child);
+		child.load();
+		return child;
+	}
+
+	removeChild(child: MockComponent): MockComponent {
+		this.children = this.children.filter((entry) => entry !== child);
+		child.unload();
+		return child;
+	}
+}
+
 export const MarkdownRendererMock = {
-	render: vi.fn(async (_app: unknown, markdown: string, el: { appendText?: (text: string) => void; createEl?: (tag: string, options?: { text?: string }) => unknown }) => {
+	render: vi.fn(async (_app: unknown, markdown: string, el: MockElement, _src: string, _component: MockComponent) => {
 		if (typeof el.appendText === "function") {
 			el.appendText(markdown);
 			return;
@@ -697,6 +810,7 @@ vi.mock("obsidian", () => ({
 	Setting: MockSetting,
 	ItemView: MockItemView,
 	Modal: MockModal,
+	Component: MockComponent,
 	MarkdownRenderer: MarkdownRendererMock,
 	htmlToMarkdown: htmlToMarkdownMock,
 	sanitizeHTMLToDom: sanitizeHTMLToDomMock,

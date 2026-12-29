@@ -4,9 +4,11 @@ import groundedResearchDefault from "../src/packs/defaults/grounded-research.jso
 import { OA_MAX_DATA_URL_BYTES, OA_MAX_IMAGES } from "../src/images/attachments";
 import { DEFAULT_SETTINGS } from "../src/settings";
 import type { StoredPackTurnData } from "../src/sessions";
-import { AuthError, NetworkError, type FinishReason } from "../src/types";
+import { AuthError, NetworkError, type ChatMessage, type FinishReason } from "../src/types";
 import { ChatView } from "../src/view";
 import {
+	MarkdownRendererMock,
+	MockComponent,
 	MockElement,
 	MockTFile,
 	NoticeMock,
@@ -1541,6 +1543,7 @@ describe("ChatView streamed text", () => {
 		transcriptEl.scrollHeight = 1000;
 		transcriptEl.clientHeight = 500;
 		transcriptEl.scrollTop = 10;
+		(view as unknown as { handleTranscriptScroll(): void }).handleTranscriptScroll();
 
 		appendDelta(view, turn, segment, "hello there");
 
@@ -1553,11 +1556,13 @@ describe("ChatView streamed text", () => {
 		transcriptEl.scrollHeight = 1000;
 		transcriptEl.clientHeight = 500;
 		transcriptEl.scrollTop = 467;
+		(view as unknown as { handleTranscriptScroll(): void }).handleTranscriptScroll();
 
 		appendDelta(view, turn, segment, "hello there");
 		expect(transcriptEl.scrollTop).toBe(467);
 
 		transcriptEl.scrollTop = 468;
+		(view as unknown as { handleTranscriptScroll(): void }).handleTranscriptScroll();
 		appendDelta(view, turn, segment, "hello there again");
 		expect(transcriptEl.scrollTop).toBe(1000);
 	});
@@ -1741,10 +1746,13 @@ describe("ChatView thoughts block", () => {
 		const stored = storedTurnsOf(view, [
 			thoughtTurn({ thinkingContent: "17 * 23 = 391", finishReason: "length" }),
 		]);
-		expect(stored).toEqual([{ role: "assistant", content: "", thinking: "17 * 23 = 391" }]);
+		expect(stored).toEqual([
+			{ role: "assistant", content: "", thinking: "17 * 23 = 391", finishReason: "length" },
+		]);
 
 		const restored = await uiTurnsOf(view, stored);
 		expect(restored[0].thinkingContent).toBe("17 * 23 = 391");
+		expect(restored[0].finishReason).toBe("length");
 	});
 
 	it("writes no thinking field when the turn has no reasoning", () => {
@@ -2056,5 +2064,1023 @@ describe("ChatView conversation image cap", () => {
 		expect(messages.some((message) => message.includes("huge.png") && message.includes("24 MB"))).toBe(
 			true,
 		);
+	});
+});
+
+// ─── Live bubbles, streaming markdown, scroll and controls (Stage 1) ───────
+
+interface TestBubble {
+	id: string;
+	kind: "pending" | "text" | "tools";
+	text: string;
+	toolIds: string[];
+	thinking?: string;
+}
+
+interface TestBubbleTurn {
+	role: "assistant";
+	content: string;
+	segments: Array<{ kind: "text"; text: string } | { kind: "tool"; id: string }>;
+	bubbles: TestBubble[];
+	toolCallMap: Record<string, unknown>;
+	thinking: boolean;
+	thinkingLabel?: string;
+	thinkingContent?: string;
+	generatedImages: never[];
+	error?: string;
+	capHit?: boolean;
+	interrupted?: boolean;
+	degraded?: boolean;
+	finishReason?: FinishReason;
+	pendingWhitespace?: string;
+}
+
+function createBubbleHarness(): {
+	view: ChatView;
+	transcriptEl: MockElement;
+	turn: TestBubbleTurn;
+	cast: Record<string, (...args: unknown[]) => unknown>;
+} {
+	const { view, transcriptEl } = createSendView();
+	const turn: TestBubbleTurn = {
+		role: "assistant",
+		content: "",
+		segments: [],
+		bubbles: [{ id: "p1", kind: "pending", text: "", toolIds: [] }],
+		toolCallMap: {},
+		thinking: true,
+		generatedImages: [],
+	};
+	Object.assign(view as unknown as Record<string, unknown>, { turns: [turn] });
+	(view as unknown as { inFlights: Map<string, AbortController> }).inFlights.set(
+		"session-a",
+		new AbortController(),
+	);
+	renderTranscriptOf(view);
+	const cast = new Proxy({} as Record<string, (...args: unknown[]) => unknown>, {
+		get: (_target, prop: string) => (...args: unknown[]) =>
+			(view as unknown as Record<string, (...inner: unknown[]) => unknown>)[prop](...args),
+	});
+	return { view, transcriptEl, turn, cast };
+}
+
+function bubbleKindsOf(turn: TestBubbleTurn): string[] {
+	return turn.bubbles.map((bubble) => bubble.kind);
+}
+
+function toolRecord(id: string, name = "vault_list"): Record<string, unknown> {
+	return { id, name, args: {}, mutates: false, status: "running" };
+}
+
+describe("ChatView live bubbles", () => {
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		vi.restoreAllMocks();
+		MarkdownRendererMock.render.mockClear();
+	});
+
+	it("renders streamed markdown on a throttle, closes fences in preview, and finishes with exact text", async () => {
+		vi.stubGlobal("window", oaWindowShim());
+		const { view, transcriptEl, inputEl } = createSendView();
+		const renders: string[] = [];
+		const spy = vi.spyOn(MarkdownRendererMock, "render");
+		spy.mockImplementation(async (_app: unknown, markdown: string, el: { appendText?: (text: string) => void }) => {
+			renders.push(markdown);
+			el.appendText?.(markdown);
+		});
+		const emptySpy = vi.spyOn(transcriptEl, "empty");
+		const exact = "```js\nconst a = 1;";
+		fetchMock.mockResolvedValue(oaDeltaStream([exact]));
+		vi.stubGlobal("fetch", fetchMock);
+
+		inputEl.value = "show code";
+		await (view as unknown as { handleSend(): Promise<void> }).handleSend();
+
+		expect(emptySpy).not.toHaveBeenCalled();
+		expect(renders.length).toBeGreaterThanOrEqual(2);
+		expect(renders[0]).toBe(`${exact}\n\`\`\``);
+		expect(renders[renders.length - 1]).toBe(exact);
+		expect(textTree(transcriptEl)).toContain("const a = 1;");
+	});
+
+	it("throttles rapid live updates and ends with a final flush", async () => {
+		vi.stubGlobal("window", oaWindowShim());
+		const calls: string[] = [];
+		const spy = vi.spyOn(MarkdownRendererMock, "render");
+		spy.mockImplementation(async (_app: unknown, markdown: string, el: { appendText?: (text: string) => void }) => {
+			calls.push(markdown);
+			el.appendText?.(markdown);
+		});
+		const { view, turn, cast } = createBubbleHarness();
+		turn.bubbles[0] = { id: "t1", kind: "text", text: "a", toolIds: [] };
+		turn.segments = [{ kind: "text", text: "a" }];
+		renderTranscriptOf(view);
+		const queue = cast.queueLiveRender as (id: string, text: string) => void;
+		queue("t1", "a");
+		await Promise.resolve();
+		calls.length = 0;
+		queue("t1", "ab");
+		queue("t1", "abc");
+		queue("t1", "abcd");
+		expect(calls).toHaveLength(0);
+		await (cast.finalizeLiveRegion as (id: string) => Promise<void>)("t1");
+		expect(calls[calls.length - 1]).toBe("abcd");
+	});
+
+	it("drops a stale offscreen render and unloads its component", async () => {
+		const { view, transcriptEl, turn, cast } = createBubbleHarness();
+		const pending: Array<{ markdown: string; el: MockElement; component: MockComponent; resolve: () => void }> = [];
+		const spy = vi.spyOn(MarkdownRendererMock, "render");
+		spy.mockImplementation((_app: unknown, markdown: string, el: MockElement, _src: string, component: MockComponent) =>
+			new Promise<void>((resolve) => {
+				pending.push({ markdown, el, component, resolve });
+			}));
+		turn.bubbles[0] = { id: "t1", kind: "text", text: "old", toolIds: [] };
+		turn.segments = [{ kind: "text", text: "old" }];
+		renderTranscriptOf(view);
+		expect(pending[0]?.markdown).toBe("old");
+		const body = findByClass(transcriptEl, "open-agent-turn-body")[0];
+		turn.bubbles[0].text = "new";
+		(turn.segments[0] as { kind: "text"; text: string }).text = "new";
+		(cast.patchBubbleText as (t: unknown, b: unknown) => void)(turn, turn.bubbles[0]);
+		const finalize = (cast.finalizeLiveRegion as (id: string) => Promise<void>)("t1");
+		pending[0].el.appendText?.("old");
+		pending[0].resolve();
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(body.textContent).toBe("");
+		expect(pending[0].component.unloaded).toBe(true);
+		expect(pending[1]?.markdown).toBe("new");
+		pending[1].el.appendText?.("new");
+		pending[1].resolve();
+		await finalize;
+		expect(body.textContent).toBe("new");
+		expect(pending[1].component.unloaded).toBe(false);
+	});
+
+	it("keeps a completed bubble untouched and not re-rendered during a later stream", async () => {
+		vi.stubGlobal("window", oaWindowShim());
+		const { view, transcriptEl, inputEl } = createSendView();
+		const completed = {
+			role: "assistant",
+			content: "",
+			segments: [{ kind: "text" as const, text: "old answer" }],
+			toolCallMap: {},
+			thinking: false,
+			generatedImages: [],
+		};
+		Object.assign(view as unknown as Record<string, unknown>, { turns: [completed] });
+		renderTranscriptOf(view);
+		const oldBody = findByClass(transcriptEl, "open-agent-turn-body")[0];
+		const spy = vi.spyOn(MarkdownRendererMock, "render");
+		spy.mockClear();
+		fetchMock.mockResolvedValue(oaDeltaStream(["fresh answer"]));
+		vi.stubGlobal("fetch", fetchMock);
+
+		inputEl.value = "next";
+		await (view as unknown as { handleSend(): Promise<void> }).handleSend();
+
+		const oldCalls = spy.mock.calls.filter((call) => call[1] === "old answer");
+		expect(oldCalls).toHaveLength(0);
+		expect(findByClass(transcriptEl, "open-agent-turn-body")[0]).toBe(oldBody);
+		expect(textTree(transcriptEl)).toContain("old answer");
+	});
+
+	it("segments bubbles around thinking, whitespace, text, and grouped tool calls", () => {
+		const { turn, cast } = createBubbleHarness();
+		const applyThinking = cast.applyThinkingDelta as (t: TestBubbleTurn, text: string) => void;
+		const applyText = cast.applyTextDelta as (t: TestBubbleTurn, text: string) => void;
+		const applyTool = cast.applyToolCallStarted as (t: TestBubbleTurn, id: string) => void;
+		const patchThinking = cast.patchTurnThinking as (t: TestBubbleTurn) => void;
+
+		applyThinking(turn, "look first");
+		applyText(turn, "\n\n");
+		turn.toolCallMap.c1 = toolRecord("c1");
+		turn.segments.push({ kind: "tool", id: "c1" });
+		applyTool(turn, "c1");
+		expect(bubbleKindsOf(turn)).toEqual(["tools"]);
+		expect(turn.bubbles[0].thinking).toBe("look first");
+		expect(turn.bubbles[0].toolIds).toEqual(["c1"]);
+
+		turn.thinking = true;
+		patchThinking(turn);
+		turn.toolCallMap.c2 = toolRecord("c2");
+		turn.segments.push({ kind: "tool", id: "c2" });
+		applyTool(turn, "c2");
+		expect(turn.bubbles).toHaveLength(1);
+		expect(turn.bubbles[0].toolIds).toEqual(["c1", "c2"]);
+
+		turn.thinking = true;
+		applyThinking(turn, "think again");
+		expect(bubbleKindsOf(turn)).toEqual(["tools", "pending"]);
+		turn.thinking = false;
+		applyText(turn, "answer one");
+		expect(bubbleKindsOf(turn)).toEqual(["tools", "text"]);
+		expect(turn.bubbles[1].text).toBe("answer one");
+		expect(turn.bubbles[1].thinking).toBe("think again");
+
+		applyText(turn, " more");
+		expect(bubbleKindsOf(turn)).toEqual(["tools", "text"]);
+		expect(turn.bubbles[1].text).toBe("answer one more");
+
+		turn.toolCallMap.c3 = toolRecord("c3", "vault_read");
+		turn.segments.push({ kind: "tool", id: "c3" });
+		applyTool(turn, "c3");
+		expect(bubbleKindsOf(turn)).toEqual(["tools", "text", "tools"]);
+		expect(turn.bubbles[2].toolIds).toEqual(["c3"]);
+	});
+
+	it("removes an empty pending bubble on finish and attaches notices to the last bubble", async () => {
+		const { transcriptEl, turn, cast } = createBubbleHarness();
+		turn.error = "Provider error: boom";
+		turn.interrupted = true;
+		await (cast.finalizeAssistantTurnDom as (t: TestBubbleTurn, index: number) => Promise<void>)(turn, 0);
+		expect(turn.bubbles).toHaveLength(0);
+		const bubbles = findByClass(transcriptEl, "open-agent-turn-assistant");
+		expect(bubbles).toHaveLength(1);
+		const tree = textTree(bubbles[0]);
+		expect(tree).toContain("Provider error: boom");
+		expect(tree).toContain("(interrupted)");
+	});
+
+	it("keeps a reasoning-only pending bubble and per-bubble thoughts state", async () => {
+		const { transcriptEl, turn, cast } = createBubbleHarness();
+		(cast.applyThinkingDelta as (t: TestBubbleTurn, text: string) => void)(turn, "only thinking");
+		turn.thinkingContent = "only thinking";
+		turn.finishReason = "length";
+		turn.thinking = false;
+		await (cast.finalizeAssistantTurnDom as (t: TestBubbleTurn, index: number) => Promise<void>)(turn, 0);
+		expect(bubbleKindsOf(turn)).toEqual(["pending"]);
+		expect(findByClass(transcriptEl, "open-agent-turn-thoughts-toggle")).toHaveLength(1);
+		expect(findByClass(transcriptEl, "open-agent-turn-thoughts-content")).toHaveLength(0);
+		clickThoughtsToggle(transcriptEl);
+		expect(thoughtsContentOf(transcriptEl)).toEqual(["only thinking"]);
+		clickThoughtsToggle(transcriptEl);
+		expect(thoughtsContentOf(transcriptEl)).toEqual([]);
+	});
+
+	it("keeps each bubble thoughts toggle independent in place", () => {
+		const { view, transcriptEl } = createSendView();
+		const turn = {
+			role: "assistant",
+			content: "",
+			segments: [
+				{ kind: "text" as const, text: "first" },
+				{ kind: "tool" as const, id: "c1" },
+				{ kind: "text" as const, text: "second" },
+			],
+			toolCallMap: { c1: toolRecord("c1") },
+			thinking: false,
+			generatedImages: [],
+		};
+		const bubbles = [
+			{ id: "b1", kind: "text" as const, text: "first", toolIds: [], thinking: "reason one" },
+			{ id: "b2", kind: "tools" as const, text: "", toolIds: ["c1"] },
+			{ id: "b3", kind: "text" as const, text: "second", toolIds: [], thinking: "reason two" },
+		];
+		Object.assign(view as unknown as Record<string, unknown>, {
+			turns: [{ ...turn, bubbles }],
+		});
+		renderTranscriptOf(view);
+		const toggles = findByClass(transcriptEl, "open-agent-turn-thoughts-toggle");
+		expect(toggles).toHaveLength(2);
+		toggles[0].click();
+		expect(thoughtsContentOf(transcriptEl)).toEqual(["reason one"]);
+		toggles[1].click();
+		expect(thoughtsContentOf(transcriptEl)).toEqual(["reason one", "reason two"]);
+		toggles[0].click();
+		expect(thoughtsContentOf(transcriptEl)).toEqual(["reason two"]);
+	});
+
+	it("patches only the changed tool card and preserves its details open state", () => {
+		const { view, transcriptEl } = createSendView();
+		const t1 = {
+			id: "c1",
+			name: "vault_write",
+			args: { path: "a.md" },
+			mutates: true,
+			status: "awaiting-consent",
+			diffRows: [],
+		};
+		const t2 = { id: "c2", name: "vault_list", args: {}, mutates: false, status: "ok" };
+		const turn = {
+			role: "assistant",
+			content: "",
+			segments: [{ kind: "tool" as const, id: "c1" }, { kind: "tool" as const, id: "c2" }],
+			bubbles: [{ id: "b1", kind: "tools" as const, text: "", toolIds: ["c1", "c2"] }],
+			toolCallMap: { c1: t1, c2: t2 },
+			thinking: false,
+			generatedImages: [],
+		};
+		Object.assign(view as unknown as Record<string, unknown>, { turns: [turn] });
+		renderTranscriptOf(view);
+		const cards = findByClass(transcriptEl, "open-agent-tool-card");
+		expect(cards).toHaveLength(2);
+		cards[0].setAttribute("open", "");
+		t1.status = "ok";
+		(view as unknown as { patchToolCard(tc: unknown): void }).patchToolCard(t1);
+		const nextCards = findByClass(transcriptEl, "open-agent-tool-card");
+		expect(nextCards).toHaveLength(2);
+		expect(nextCards[0]).not.toBe(cards[0]);
+		expect(nextCards[0].attrs.open).toBe("");
+		expect(nextCards[1]).toBe(cards[1]);
+	});
+
+	it("updates only the diff card on computeAndStoreDiff and never rebuilds the transcript", async () => {
+		const { view, transcriptEl } = createSendView();
+		const t1 = {
+			id: "c1",
+			name: "vault_write",
+			args: { path: "a.md" },
+			mutates: true,
+			status: "awaiting-consent",
+			diffRows: undefined as unknown[] | undefined,
+		};
+		const turn = {
+			role: "assistant",
+			content: "",
+			segments: [{ kind: "tool" as const, id: "c1" }],
+			bubbles: [{ id: "b1", kind: "tools" as const, text: "", toolIds: ["c1"] }],
+			toolCallMap: { c1: t1 },
+			thinking: false,
+			generatedImages: [],
+		};
+		Object.assign(view as unknown as Record<string, unknown>, { turns: [turn] });
+		const rebuild = vi.spyOn(view as unknown as { renderTranscript(): void }, "renderTranscript");
+		const internals = view as unknown as {
+			scheduleDiffComputation(tc: unknown): void;
+			buildDiffRows(tc: unknown): Promise<unknown[]>;
+		};
+		rebuild.mockClear();
+		vi.spyOn(internals, "buildDiffRows").mockResolvedValue([]);
+		renderTranscriptOf(view);
+		const callsBefore = rebuild.mock.calls.length;
+		await internals.buildDiffRows(t1);
+		t1.diffRows = [];
+		await (view as unknown as { computeAndStoreDiff(tc: unknown): Promise<void> }).computeAndStoreDiff(t1);
+		expect(rebuild.mock.calls.length).toBe(callsBefore);
+		expect(textTree(transcriptEl)).toContain("(no preview)");
+	});
+
+	it("stops without a full transcript rebuild", () => {
+		const { view, transcriptEl } = createSendView();
+		const cancelPendingConsent = vi.fn();
+		Object.assign((view as unknown as { deps: Record<string, unknown> }).deps, {
+			consent: { cancelPendingConsent, resetSession: vi.fn() },
+			undo: { clear: vi.fn() },
+		});
+		const rebuild = vi.spyOn(view as unknown as { renderTranscript(): void }, "renderTranscript");
+		const ctrl = new AbortController();
+		(view as unknown as { inFlights: Map<string, AbortController> }).inFlights.set("session-a", ctrl);
+		(view as unknown as { handleStop(): void }).handleStop();
+		expect(rebuild).not.toHaveBeenCalled();
+		expect(cancelPendingConsent).toHaveBeenCalled();
+		expect(ctrl.signal.aborted).toBe(true);
+		expect(transcriptEl.children).toHaveLength(0);
+	});
+
+	it("clears timers and unloads live components on close", async () => {
+		vi.stubGlobal("window", {
+			...oaWindowShim(),
+			addEventListener: (): void => undefined,
+			removeEventListener: (): void => undefined,
+		});
+		const { view, turn } = createBubbleHarness();
+		Object.assign((view as unknown as { deps: Record<string, unknown> }).deps, {
+			consent: { cancelPendingConsent: vi.fn(), resetSession: vi.fn() },
+			undo: { clear: vi.fn() },
+		});
+		const pending: Array<{ component: MockComponent; resolve: () => void }> = [];
+		const spy = vi.spyOn(MarkdownRendererMock, "render");
+		spy.mockImplementation((_app: unknown, _markdown: string, _el: unknown, _src: string, component: MockComponent) =>
+			new Promise<void>((resolve) => {
+				pending.push({ component, resolve });
+			}));
+		turn.bubbles[0] = { id: "t1", kind: "text", text: "live", toolIds: [] };
+		turn.segments = [{ kind: "text", text: "live" }];
+		renderTranscriptOf(view);
+		expect(pending.length).toBeGreaterThan(0);
+		await (view as unknown as { onClose(): Promise<void> }).onClose();
+		expect(pending[0].component.unloaded).toBe(true);
+		expect((view as unknown as { liveRegions: Map<string, unknown> }).liveRegions.size).toBe(0);
+		pending[0].resolve();
+		await Promise.resolve();
+	});
+
+	it("tracks sticky-bottom scroll and leaves an unpinned reader alone", () => {
+		const { view, transcriptEl, turn, cast } = createBubbleHarness();
+		turn.bubbles[0] = { id: "t1", kind: "text", text: "hello", toolIds: [] };
+		turn.segments = [{ kind: "text", text: "hello" }];
+		renderTranscriptOf(view);
+		transcriptEl.scrollHeight = 1000;
+		transcriptEl.clientHeight = 500;
+		transcriptEl.scrollTop = 10;
+		(cast.handleTranscriptScroll as () => void)();
+		transcriptEl.scrollTop = 500;
+		const append = cast.appendStreamedText as (t: TestBubbleTurn) => void;
+		turn.segments = [{ kind: "text", text: "hello again" }];
+		append(turn);
+		expect(transcriptEl.scrollTop).toBe(500);
+	});
+
+	it("keeps following the stream when one update grows the transcript by more than 32 px", () => {
+		const { view, transcriptEl, turn, segment } = createAppendingView("hello");
+		transcriptEl.scrollHeight = 1000;
+		transcriptEl.clientHeight = 500;
+		transcriptEl.scrollTop = 500;
+		(view as unknown as { handleTranscriptScroll(): void }).handleTranscriptScroll();
+		transcriptEl.scrollHeight = 1100;
+
+		appendDelta(view, turn, segment, "a much taller paragraph");
+
+		expect(transcriptEl.scrollTop).toBe(1100);
+	});
+
+	it("renders only the active turn's last bubble as a live streaming region", () => {
+		const { view, transcriptEl } = createTranscriptView();
+		Object.assign(view as unknown as { transcriptEl: MockElement }, { transcriptEl });
+		const oldTurn = {
+			role: "assistant",
+			content: "",
+			segments: [{ kind: "text" as const, text: "done" }],
+			bubbles: [{ id: "old-bubble", kind: "text" as const, text: "done", toolIds: [] }],
+			toolCallMap: {},
+			thinking: false,
+			generatedImages: [],
+		};
+		const activeTurn = {
+			role: "assistant",
+			content: "",
+			segments: [{ kind: "text" as const, text: "live" }],
+			bubbles: [
+				{ id: "tool-bubble", kind: "tools" as const, text: "", toolIds: [] },
+				{ id: "live-bubble", kind: "text" as const, text: "live", toolIds: [] },
+			],
+			toolCallMap: {},
+			thinking: true,
+			generatedImages: [],
+		};
+		Object.assign(view as unknown as Record<string, unknown>, { turns: [oldTurn, activeTurn] });
+		(view as unknown as { inFlights: Map<string, AbortController> }).inFlights.set("session-a", new AbortController());
+		renderTranscriptOf(view);
+		const regions = (view as unknown as { liveRegions: Map<string, unknown> }).liveRegions;
+		expect(regions.size).toBe(1);
+		expect(regions.has("live-bubble")).toBe(true);
+	});
+
+	it("clears stopping state after a stopped classic turn completes", async () => {
+		vi.stubGlobal("window", oaWindowShim());
+		const { view, inputEl } = createSendView();
+		fetchMock.mockResolvedValue(
+			oaDeltaStream(["answer"], {
+				delayMs: 20,
+				onPull: () => {
+					(view as unknown as { stoppingSessions: Set<string> }).stoppingSessions.add("session-a");
+				},
+			}),
+		);
+		vi.stubGlobal("fetch", fetchMock);
+		inputEl.value = "stop me";
+		await (view as unknown as { handleSend(): Promise<void> }).handleSend();
+		expect((view as unknown as { stoppingSessions: Set<string> }).stoppingSessions.has("session-a")).toBe(false);
+		expect((view as unknown as { stopBtn: MockElement }).stopBtn.textContent).toBe("Stop");
+	});
+
+	it("disables edit and retry buttons while busy and enables them when idle", () => {
+		const { view, transcriptEl } = createSendView();
+		const userTurn = { role: "user", content: "first", segments: [], toolCallMap: {}, thinking: false };
+		const assistantTurn = {
+			role: "assistant",
+			content: "",
+			segments: [],
+			bubbles: [{ id: "b1", kind: "pending" as const, text: "", toolIds: [] }],
+			toolCallMap: {},
+			thinking: false,
+			generatedImages: [],
+			error: "boom",
+		};
+		Object.assign(view as unknown as Record<string, unknown>, { turns: [userTurn, assistantTurn] });
+		renderTranscriptOf(view);
+		const buttons = findByClass(transcriptEl, "open-agent-turn-edit-btn");
+		expect(buttons.length).toBeGreaterThan(0);
+		(view as unknown as { inFlights: Map<string, AbortController> }).inFlights.set("session-a", new AbortController());
+		(view as unknown as { refreshBusyState(): void }).refreshBusyState();
+		expect(buttons.every((button) => button.disabled)).toBe(true);
+		(view as unknown as { inFlights: Map<string, AbortController> }).inFlights.delete("session-a");
+		(view as unknown as { refreshBusyState(): void }).refreshBusyState();
+		expect(buttons.every((button) => !button.disabled)).toBe(true);
+	});
+
+	it("rebuilds the transcript before retrying a failed turn", () => {
+		const { view, transcriptEl } = createSendView();
+		const userTurn = { role: "user", content: "first", segments: [], toolCallMap: {}, thinking: false };
+		const assistantTurn = {
+			role: "assistant",
+			content: "",
+			segments: [],
+			bubbles: [{ id: "b1", kind: "pending" as const, text: "", toolIds: [] }],
+			toolCallMap: {},
+			thinking: false,
+			generatedImages: [],
+			error: "boom",
+		};
+		Object.assign(view as unknown as Record<string, unknown>, { turns: [userTurn, assistantTurn] });
+		renderTranscriptOf(view);
+		const rebuild = vi.spyOn(view as unknown as { renderTranscript(): void }, "renderTranscript");
+		const send = vi.spyOn(view as unknown as { handleSend(): Promise<void> }, "handleSend").mockResolvedValue(undefined);
+		const retry = findByClass(transcriptEl, "open-agent-turn-edit-btn").find(
+			(button) => (button as unknown as { attrs: Record<string, string> }).attrs["aria-label"] === "Retry",
+		);
+		expect(retry).toBeDefined();
+		retry?.click();
+		expect(rebuild).toHaveBeenCalled();
+		expect(send).toHaveBeenCalledTimes(1);
+		expect((view as unknown as { turns: unknown[] }).turns).toHaveLength(0);
+	});
+
+	it("rebuilds the transcript before submitting an edited message", async () => {
+		vi.stubGlobal("window", {
+			...oaWindowShim(),
+			requestAnimationFrame: (): number => 0,
+		});
+		const { view, transcriptEl } = createSendView();
+		const userTurn = { role: "user", content: "first", segments: [], toolCallMap: {}, thinking: false };
+		const assistantTurn = {
+			role: "assistant",
+			content: "answer",
+			segments: [{ kind: "text" as const, text: "answer" }],
+			toolCallMap: {},
+			thinking: false,
+			generatedImages: [],
+		};
+		Object.assign(view as unknown as Record<string, unknown>, {
+			turns: [userTurn, assistantTurn],
+			editingTurnIndex: 0,
+			editingText: "edited",
+		});
+		renderTranscriptOf(view);
+		expect(findByClass(transcriptEl, "open-agent-turn-edit-area")).toHaveLength(1);
+		const rebuild = vi.spyOn(view as unknown as { renderTranscript(): void }, "renderTranscript");
+		const send = vi.spyOn(view as unknown as { handleSend(): Promise<void> }, "handleSend").mockResolvedValue(undefined);
+		await (view as unknown as { submitEdit(index: number): Promise<void> }).submitEdit(0);
+		expect(rebuild).toHaveBeenCalled();
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(findByClass(transcriptEl, "open-agent-turn-edit-area")).toHaveLength(0);
+	});
+
+	it("ships bubble, scroll, and mobile tap-target styles", () => {
+		expect(agentWorkStyles).toContain(".open-agent-bubble");
+		expect(agentWorkStyles).toContain("overscroll-behavior: contain");
+		expect(agentWorkStyles).toContain("touch-action: manipulation");
+	});
+
+	it("registers the transcript scroll listener as passive", async () => {
+		const { view } = createTranscriptView();
+		const internals = view as unknown as {
+			populateModelDatalist(): Promise<void>;
+			refreshPacks(): Promise<void>;
+			contentEl: MockElement;
+		};
+		internals.populateModelDatalist = async () => undefined;
+		internals.refreshPacks = async () => undefined;
+		vi.stubGlobal("window", { ...oaWindowShim(), addEventListener: (): void => undefined });
+		await view.onOpen();
+		const transcript = findByClass(internals.contentEl, "open-agent-transcript")[0];
+		const options = transcript.listenerOptions.get("scroll") ?? [];
+		expect(options).toContainEqual({ passive: true });
+	});
+});
+
+// ─── Conversation memory, persistence, and session wiring (Stage 2) ────────
+
+interface HistoryTurn {
+	role: "user" | "assistant";
+	content: string;
+	images?: Array<Record<string, unknown>>;
+	segments: Array<{ kind: "text"; text: string } | { kind: "tool"; id: string }>;
+	bubbles?: TestBubble[];
+	toolCallMap: Record<string, Record<string, unknown>>;
+	thinking: boolean;
+	thinkingContent?: string;
+	finishReason?: FinishReason;
+	generatedImages?: unknown[];
+	packTurn?: StoredPackTurnData;
+}
+
+interface HistoryCast {
+	buildConversationMessages(turns: unknown[], skip?: unknown): ChatMessage[];
+	bubblesForTurn(turn: unknown): TestBubble[];
+}
+
+function historyOf(view: ChatView, turns: unknown[], skip?: unknown): ChatMessage[] {
+	return (view as unknown as HistoryCast).buildConversationMessages(turns, skip);
+}
+
+function historyTurn(overrides: Partial<HistoryTurn> = {}): HistoryTurn {
+	return {
+		role: "assistant",
+		content: "",
+		segments: [],
+		toolCallMap: {},
+		thinking: false,
+		generatedImages: [],
+		...overrides,
+	};
+}
+
+function historyUser(content: string, images?: Array<Record<string, unknown>>): HistoryTurn {
+	return historyTurn({ role: "user", content, ...(images ? { images } : {}) });
+}
+
+function oaRawSseStream(records: string[]): unknown {
+	const encoder = new TextEncoder();
+	const chunks = records.map((record) => encoder.encode(record));
+	let index = 0;
+	const body = new ReadableStream<Uint8Array>({
+		async pull(controller) {
+			if (index >= chunks.length) {
+				controller.close();
+				return;
+			}
+			controller.enqueue(chunks[index]);
+			index += 1;
+		},
+	});
+	return {
+		ok: true,
+		status: 200,
+		headers: { get: (name: string) => (name.toLowerCase() === "content-type" ? "text/event-stream" : null) },
+		body,
+		text: async () => "",
+	};
+}
+
+function sentMessages(call: unknown[]): ChatMessage[] {
+	const init = call[1] as { body?: string } | undefined;
+	const body = JSON.parse(String(init?.body ?? "{}")) as { messages?: ChatMessage[] };
+	return (body.messages ?? []).filter((message) => message.role !== "system");
+}
+
+describe("ChatView conversation memory", () => {
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		vi.restoreAllMocks();
+		MarkdownRendererMock.render.mockClear();
+	});
+
+	it("replays prior tool calls, tool results, and session id on the next user turn", async () => {
+		vi.stubGlobal("window", oaWindowShim());
+		const { view, inputEl } = createSendView();
+		const deps = (view as unknown as { deps: ViewDeps }).deps;
+		const toolResult = { ok: true as const, value: { path: "note.md", bytes: 12 } };
+		const writeTool = {
+			name: "vault_write",
+			description: "Write a note",
+			schema: { type: "object" as const, properties: { path: { type: "string" as const } } },
+			category: "vault_write" as const,
+			mutates: true,
+			run: vi.fn(async () => toolResult),
+		};
+		const requestApproval = vi.fn(
+			async (_tool: unknown, _args: unknown, _id?: string, _sessionId?: string) => true,
+		);
+		Object.assign(deps, {
+			tools: {
+				list: () => [writeTool],
+				get: (name: string) => (name === "vault_write" ? writeTool : undefined),
+			},
+			consent: {
+				isRefused: () => false,
+				requestApproval,
+				cancelPendingConsent: vi.fn(),
+				resetSession: vi.fn(),
+			},
+		});
+
+		const toolCallStream = oaRawSseStream([
+			`data: ${JSON.stringify({ choices: [{ delta: { content: "Let me write it." } }] })}\n\n`,
+			`data: ${JSON.stringify({
+				choices: [
+					{
+						delta: {
+							tool_calls: [
+								{
+									index: 0,
+									id: "call-1",
+									type: "function",
+									function: { name: "vault_write", arguments: "{\"path\":\"note.md\"}" },
+								},
+							],
+						},
+						finish_reason: "tool_calls",
+					},
+				],
+			})}\n\n`,
+			"data: [DONE]\n\n",
+		]);
+		fetchMock
+			.mockResolvedValueOnce(toolCallStream)
+			.mockResolvedValueOnce(oaDeltaStream(["I wrote note.md."]))
+			.mockResolvedValueOnce(oaDeltaStream(["Second answer."]));
+		vi.stubGlobal("fetch", fetchMock);
+
+		inputEl.value = "first question";
+		await (view as unknown as { handleSend(): Promise<void> }).handleSend();
+
+		expect(requestApproval).toHaveBeenCalledTimes(1);
+		expect(requestApproval.mock.calls[0]?.[2]).toBe("call-1");
+		expect(requestApproval.mock.calls[0]?.[3]).toBe("session-a");
+
+		inputEl.value = "second question";
+		await (view as unknown as { handleSend(): Promise<void> }).handleSend();
+
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+		const history = sentMessages(fetchMock.mock.calls[2]);
+		expect(history).toEqual([
+			{ role: "user", content: "first question" },
+			{
+				role: "assistant",
+				content: "Let me write it.",
+				tool_calls: [
+					{
+						id: "call-1",
+						type: "function",
+						function: { name: "vault_write", arguments: "{\"path\":\"note.md\"}" },
+					},
+				],
+			},
+			{
+				role: "tool",
+				tool_call_id: "call-1",
+				name: "vault_write",
+				content: JSON.stringify(toolResult),
+			},
+			{ role: "assistant", content: "I wrote note.md." },
+			{ role: "user", content: "second question" },
+		]);
+	});
+
+	it("reloads a structured stored turn with bubbles, tool calls, and finishReason", async () => {
+		const { view } = createTranscriptView();
+		const stored = [
+			historyUser("first question"),
+			{
+				role: "assistant",
+				content: "Let me look.\n\nDone.",
+				thinking: "look first",
+				finishReason: "stop",
+				bubbles: [
+					{ kind: "text", text: "Let me look.", thinking: "look first" },
+					{ kind: "tools", text: "", toolIds: ["call-1"] },
+					{ kind: "text", text: "Done." },
+				],
+				toolCalls: [
+					{
+						id: "call-1",
+						name: "vault_list",
+						args: { glob: "*.md" },
+						mutates: false,
+						status: "ok",
+						result: { ok: true, value: { files: [{ path: "a.md" }] } },
+					},
+				],
+			},
+		];
+		const restored = await uiTurnsOf(view, stored);
+		const assistant = restored[1] as unknown as HistoryTurn;
+		expect(assistant.bubbles?.map((bubble) => bubble.kind)).toEqual(["text", "tools", "text"]);
+		expect(assistant.bubbles?.[1].toolIds).toEqual(["call-1"]);
+		expect(assistant.finishReason).toBe("stop");
+		expect(assistant.toolCallMap["call-1"]?.result).toEqual({
+			ok: true,
+			value: { files: [{ path: "a.md" }] },
+		});
+		expect(assistant.segments).toEqual([
+			{ kind: "text", text: "Let me look." },
+			{ kind: "tool", id: "call-1" },
+			{ kind: "text", text: "Done." },
+		]);
+
+		const history = historyOf(view, restored);
+		expect(history).toEqual([
+			{ role: "user", content: "first question" },
+			{
+				role: "assistant",
+				content: "Let me look.",
+				tool_calls: [
+					{
+						id: "call-1",
+						type: "function",
+						function: { name: "vault_list", arguments: "{\"glob\":\"*.md\"}" },
+					},
+				],
+			},
+			{
+				role: "tool",
+				tool_call_id: "call-1",
+				name: "vault_list",
+				content: JSON.stringify({ ok: true, value: { files: [{ path: "a.md" }] } }),
+			},
+			{ role: "assistant", content: "Done." },
+		]);
+	});
+
+	it("loads a legacy stored turn as one text bubble", async () => {
+		const { view } = createTranscriptView();
+		const restored = await uiTurnsOf(view, [{ role: "assistant", content: "old answer" }]);
+		const bubbles = (view as unknown as HistoryCast).bubblesForTurn(restored[0]);
+		expect(bubbles).toHaveLength(1);
+		expect(bubbles[0].kind).toBe("text");
+		expect(bubbles[0].text).toBe("old answer");
+	});
+
+	it("includes pack turn answers in Classic follow-up history", () => {
+		const { view } = createTranscriptView();
+		const packTurn: StoredPackTurnData = {
+			packId: "grounded-research",
+			packName: "Grounded Research",
+			researchMarkdown: "Grounded answer.",
+			verifiedSummary: "- Short summary",
+		};
+		const turns = [
+			historyUser("research this"),
+			historyTurn({ packTurn }),
+			historyUser("follow up"),
+		];
+		expect(historyOf(view, turns)).toEqual([
+			{ role: "user", content: "research this" },
+			{ role: "assistant", content: "Grounded answer." },
+			{ role: "user", content: "follow up" },
+		]);
+
+		const summaryOnly = [
+			historyUser("research this"),
+			historyTurn({ packTurn: { packId: "p", packName: "P", verifiedSummary: "- Only summary" } }),
+			historyUser("follow up"),
+		];
+		expect(historyOf(view, summaryOnly)[1]).toEqual({ role: "assistant", content: "- Only summary" });
+	});
+
+	it("joins multi-step text with a blank line in storage and history", () => {
+		const { view } = createTranscriptView();
+		const live = historyTurn({
+			segments: [{ kind: "text", text: "first" }, { kind: "text", text: "second" }],
+			bubbles: [{ id: "b1", kind: "text", text: "firstsecond", toolIds: [] }],
+		});
+		const stored = storedTurnsOf(view, [live]);
+		expect(stored[0].content).toBe("first\n\nsecond");
+
+		expect(historyOf(view, [live])).toEqual([{ role: "assistant", content: "first\n\nsecond" }]);
+
+		const segmented = historyTurn({
+			segments: [
+				{ kind: "text", text: "first" },
+				{ kind: "tool", id: "c1" },
+				{ kind: "text", text: "second" },
+			],
+			bubbles: [
+				{ id: "b1", kind: "text", text: "first", toolIds: [] },
+				{ id: "b2", kind: "tools", text: "", toolIds: ["c1"] },
+				{ id: "b3", kind: "text", text: "second", toolIds: [] },
+			],
+			toolCallMap: { c1: { id: "c1", name: "vault_list", args: {}, mutates: false, status: "ok", result: { ok: true, value: {} } } },
+		});
+		const segmentedStored = storedTurnsOf(view, [segmented]);
+		expect(segmentedStored[0].content).toBe("first\n\nsecond");
+		expect((segmentedStored[0].bubbles as unknown[]).length).toBe(3);
+	});
+
+	it("pairs every replayed tool call with a result and gives unfinished calls a synthetic error", () => {
+		const { view } = createTranscriptView();
+		const turn = historyTurn({
+			segments: [
+				{ kind: "text", text: "calling" },
+				{ kind: "tool", id: "call-1" },
+				{ kind: "tool", id: "call-2" },
+			],
+			bubbles: [{ id: "b1", kind: "tools", text: "", toolIds: ["call-1", "call-2"] }],
+			toolCallMap: {
+				"call-1": {
+					id: "call-1",
+					name: "vault_list",
+					args: {},
+					mutates: false,
+					status: "ok",
+					result: { ok: true, value: { files: [] } },
+				},
+				"call-2": {
+					id: "call-2",
+					name: "vault_write",
+					args: { path: "b.md" },
+					mutates: true,
+					status: "running",
+				},
+			},
+		});
+		const history = historyOf(view, [turn]);
+		expect(history).toHaveLength(3);
+		const assistant = history[0];
+		expect(assistant.role).toBe("assistant");
+		expect(assistant.tool_calls?.map((call) => call.id)).toEqual(["call-1", "call-2"]);
+		expect(history.filter((message) => message.role === "tool").map((message) => message.tool_call_id)).toEqual([
+			"call-1",
+			"call-2",
+		]);
+		const unfinished = JSON.parse(String(history[2].content)) as { ok: boolean; error: string };
+		expect(unfinished.ok).toBe(false);
+		expect(unfinished.error).toBe("InterruptedError");
+	});
+
+	it("never emits orphan tool calls when the tool record is missing", () => {
+		const { view } = createTranscriptView();
+		const turn = historyTurn({
+			segments: [{ kind: "text", text: "answer only" }, { kind: "tool", id: "ghost" }],
+			bubbles: [{ id: "b1", kind: "tools", text: "", toolIds: ["ghost"] }],
+		});
+		const history = historyOf(view, [turn]);
+		expect(history.every((message) => !message.tool_calls || message.tool_calls.length > 0)).toBe(true);
+		expect(history.some((message) => message.role === "tool")).toBe(false);
+		expect(history).toEqual([{ role: "assistant", content: "answer only" }]);
+	});
+
+	it("merges consecutive user messages when an empty assistant turn sits between them", () => {
+		const { view } = createTranscriptView();
+		const history = historyOf(view, [
+			historyUser("first"),
+			historyTurn({ segments: [], bubbles: [] }),
+			historyUser("second"),
+		]);
+		expect(history).toEqual([{ role: "user", content: "first\n\nsecond" }]);
+	});
+
+	it("caps conversation images when building user messages", () => {
+		const { view } = createTranscriptView();
+		const image = (id: string, url: string) => ({ id, name: `${id}.png`, mimeType: "image/png", size: 8, url });
+		const turns = Array.from({ length: OA_MAX_IMAGES + 1 }, (_value, index) =>
+			historyUser("", [image(`i${index}`, `data:image/png;base64,i${index}==`)]),
+		);
+		const history = historyOf(view, turns);
+		const imageMessages = history.filter(
+			(message) => message.role === "user" && Array.isArray(message.content),
+		);
+		expect(imageMessages.length).toBeLessThanOrEqual(OA_MAX_IMAGES);
+		const urls = imageMessages.flatMap((message) =>
+			Array.isArray(message.content)
+				? message.content.filter((part) => part.type === "image_url").map((part) => part.image_url.url)
+				: [],
+		);
+		expect(urls).toHaveLength(OA_MAX_IMAGES);
+		expect(urls[urls.length - 1]).toBe(`data:image/png;base64,i${OA_MAX_IMAGES}==`);
+	});
+
+	it("persists finishReason and shows the budget-exhausted notice after reload", async () => {
+		const { view, transcriptEl } = createTranscriptView();
+		const stored = storedTurnsOf(view, [
+			thoughtTurn({ thinkingContent: "spent the budget", finishReason: "length" }),
+		]);
+		expect(stored).toEqual([
+			{ role: "assistant", content: "", thinking: "spent the budget", finishReason: "length" },
+		]);
+		const restored = await uiTurnsOf(view, stored);
+		expect(restored[0].finishReason).toBe("length");
+		Object.assign(view as unknown as Record<string, unknown>, { turns: restored });
+
+		renderTranscriptOf(view);
+
+		expect(textTree(transcriptEl)).toContain(EMPTY_REPLY_LINE);
+	});
+
+	it("cancels pending consent for the active session on stop and on the aborted send", async () => {
+		vi.stubGlobal("window", oaWindowShim());
+		const { view, inputEl } = createSendView();
+		const deps = (view as unknown as { deps: ViewDeps }).deps;
+		const cancelPendingConsent = vi.fn();
+		Object.assign(deps, {
+			consent: {
+				cancelPendingConsent,
+				resetSession: vi.fn(),
+				isRefused: () => false,
+				requestApproval: vi.fn(async () => true),
+			},
+			undo: { clear: vi.fn() },
+		});
+		let stopped = false;
+		fetchMock.mockResolvedValue(
+			oaDeltaStream(["a", "b"], {
+				delayMs: 5,
+				onPull: () => {
+					if (stopped) return;
+					stopped = true;
+					(view as unknown as { handleStop(): void }).handleStop();
+				},
+			}),
+		);
+		vi.stubGlobal("fetch", fetchMock);
+
+		inputEl.value = "hello";
+		await (view as unknown as { handleSend(): Promise<void> }).handleSend();
+
+		expect(cancelPendingConsent).toHaveBeenCalled();
+		expect(cancelPendingConsent.mock.calls.every((call) => call[0] === "session-a")).toBe(true);
 	});
 });

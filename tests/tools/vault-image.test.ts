@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => {
 	class MockTFile {
 		path: string;
-		stat = { size: 0 };
+		stat = { size: 0, mtime: 0 };
 		constructor(path: string) {
 			this.path = path;
 		}
@@ -36,6 +36,7 @@ const WEBP_BYTES = new Uint8Array([
 interface FileSpec {
 	path: string;
 	size?: number;
+	mtime?: number;
 	bytes?: Uint8Array;
 }
 
@@ -51,6 +52,7 @@ function makeApp(options: AppOptions) {
 		const file = new mocks.MockTFile(spec.path);
 		const bytes = spec.bytes ?? PNG_BYTES;
 		file.stat.size = spec.size ?? bytes.length;
+		file.stat.mtime = spec.mtime ?? 0;
 		return { file, bytes };
 	});
 	const tfileByPath = new Map(tfiles.map(({ file }) => [file.path, file]));
@@ -84,7 +86,7 @@ describe("openAgentVaultImageTool metadata", () => {
 
 describe("openAgentVaultImageTool resolution", () => {
 	it("returns the display payload for a direct vault path", async () => {
-		const app = makeApp({ files: [{ path: "Nora Portrait.png" }] });
+		const app = makeApp({ files: [{ path: "Nora Portrait.png", mtime: 1700000000000 }] });
 		const result = await runImage(app, "Nora Portrait.png");
 		expect(result.ok).toBe(true);
 		if (!result.ok) throw new Error(result.error);
@@ -94,6 +96,7 @@ describe("openAgentVaultImageTool resolution", () => {
 			markdownEmbed: "![[Nora Portrait.png]]",
 			mimeType: "image/png",
 			size: PNG_BYTES.length,
+			modifiedAt: new Date(1700000000000).toISOString(),
 		});
 	});
 

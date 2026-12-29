@@ -2,6 +2,7 @@ import { type App, TFile, TFolder } from "obsidian";
 import { type UndoBuffer } from "../../consent/undo";
 import { defineTool, fail, ok } from "../define";
 import { PathError, safeVaultPath } from "./path-safe";
+import { oaFileStatsAfterWrite } from "./timestamps";
 
 interface Args {
 	path: string;
@@ -13,7 +14,7 @@ export function appendTool(app: App, undo: UndoBuffer) {
 	return defineTool<Args>({
 		name: "vault_append",
 		description:
-			"Append text to an EXISTING TEXT FILE. The tool never creates a file and rejects folders. By default it inserts one newline before the appended content only when the existing file is non-empty and lacks a trailing newline.",
+			"Append text to an EXISTING TEXT FILE. The tool never creates a file and rejects folders. By default it inserts one newline before the appended content only when the existing file is non-empty and lacks a trailing newline. The result includes `size` and `modifiedAt` for the file after the append; `modifiedAt` is the last-modified time in UTC ISO-8601 format (null when unavailable).",
 		category: "vault_write",
 		mutates: true,
 		schema: {
@@ -54,7 +55,13 @@ export function appendTool(app: App, undo: UndoBuffer) {
 			await app.vault.modify(file, after);
 			undo.record({ path: p, before, after });
 
-			return ok({ path: p, bytesAppended: after.length - before.length });
+			const stats = oaFileStatsAfterWrite(app, p, file, after.length);
+			return ok({
+				path: p,
+				bytesAppended: after.length - before.length,
+				size: stats.size,
+				modifiedAt: stats.modifiedAt,
+			});
 		},
 	});
 }

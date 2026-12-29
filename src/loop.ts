@@ -13,6 +13,7 @@ export interface RunTurnOptions {
 	resolveToolImages?: ResolveToolImages;
 	getConversationImages?: GetConversationImages;
 	getImageModel?: GetImageModel;
+	sessionId?: string;
 }
 
 const BASE_SYSTEM_PROMPT = `You are a helpful assistant with access to tools for searching and managing an Obsidian vault.
@@ -28,6 +29,8 @@ For an edit, inspect and attach the actual source and use operation="edit". Pres
 When searching or listing broadly, always include files in the vault's top-level directory as well as nested folders. In vault_list, the glob patterns "**/*" and "**/*.md" include root-level entries; "*" and "*.md" explicitly list only root-level entries. Check root-level files explicitly whenever a narrower or folder-prefixed glob might omit them. Never assume a recursive-looking construction has covered the root without verifying its scope.
 
 When you use a tool, always follow up with a natural language response explaining what you found — even if the result is empty or an error. Exception: if image_generate fails, the current run stops automatically; do not continue with another model response or tool attempt.
+
+File tool results include modifiedAt, the last-modified time in UTC ISO-8601 format. Do not re-read a file whose content is already in the conversation unless its modifiedAt changed or the content is no longer in context. Before you update or overwrite a file that you read earlier, check its current modifiedAt with vault_metadata or vault_list. Re-read the file only when the timestamp changed.
 
 When a search returns no results:
 - Try alternative search terms or strategies (e.g. different keywords, broader queries)
@@ -55,5 +58,6 @@ export async function* runTurn(
 		resolveToolImages: opts.resolveToolImages,
 		getConversationImages: opts.getConversationImages,
 		getImageModel: opts.getImageModel,
+		sessionId: opts.sessionId,
 	});
 }

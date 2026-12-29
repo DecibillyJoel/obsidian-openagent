@@ -1,5 +1,6 @@
 import { type App, TFile, TFolder } from "obsidian";
 import { defineTool, fail, ok } from "../define";
+import { oaFileSize, oaModifiedAt } from "./timestamps";
 
 interface Args {
 	glob: string;
@@ -11,6 +12,7 @@ interface Entry {
 	path: string;
 	type: "file" | "folder";
 	size?: number;
+	modifiedAt?: string | null;
 	children?: number;
 }
 
@@ -18,7 +20,7 @@ export function listTool(app: App) {
 	return defineTool<Args>({
 		name: "vault_list",
 		description:
-			"List FILES AND FOLDERS whose complete vault-relative paths match a glob. `*` matches within one path segment; `**` matches recursively across folders. A leading `**/` matches zero or more folders, so `**/*` and `**/*.md` include files in the vault root as well as nested folders. When completeness matters, explicitly verify that the chosen glob covers root-level files. Use `type` to return all entries, files only, or folders only. Every returned image-file entry includes exact dimensions, exact reduced aspectRatio, nearestSupportedAspectRatio, and resolution tier.",
+			"List FILES AND FOLDERS whose complete vault-relative paths match a glob. `*` matches within one path segment; `**` matches recursively across folders. A leading `**/` matches zero or more folders, so `**/*` and `**/*.md` include files in the vault root as well as nested folders. When completeness matters, explicitly verify that the chosen glob covers root-level files. Use `type` to return all entries, files only, or folders only. Every file entry includes `size` and `modifiedAt`, the last-modified time in UTC ISO-8601 format (null when unavailable). Every returned image-file entry includes exact dimensions, exact reduced aspectRatio, nearestSupportedAspectRatio, and resolution tier.",
 		category: "vault_read",
 		mutates: false,
 		schema: {
@@ -58,7 +60,12 @@ export function listTool(app: App) {
 					entries.push({ path: item.path, type: "folder", children: item.children.length });
 				} else if (item instanceof TFile) {
 					if (type === "folder") continue;
-					entries.push({ path: item.path, type: "file", size: item.stat?.size ?? 0 });
+					entries.push({
+						path: item.path,
+						type: "file",
+						size: oaFileSize(item),
+						modifiedAt: oaModifiedAt(item),
+					});
 				} else {
 					continue;
 				}

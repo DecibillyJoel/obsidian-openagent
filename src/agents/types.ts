@@ -23,6 +23,7 @@ export interface AgentRunOptions {
 	responseFormat?: ResponseFormatConfig;
 	resolveToolImages?: ResolveToolImages;
 	getImageModel?: GetImageModel;
+	sessionId?: string;
 }
 
 export type AgentEvent = LoopEvent;

@@ -4,6 +4,7 @@ import { defineTool, fail, ok } from "../define";
 import { PathError, safeVaultPath } from "./path-safe";
 import { extractFrontmatterBlock, mergeFrontmatter, stitchFrontmatter } from "./frontmatter";
 import { NotAFolderError, ensureParentFolder, openAgentEnsureFolderPath } from "./ensure-folder";
+import { oaFileStatsAfterWrite } from "./timestamps";
 
 interface Args {
 	path: string;
@@ -16,7 +17,7 @@ export function writeTool(app: App, undo: UndoBuffer) {
 	return defineTool<Args>({
 		name: "vault_write",
 		description:
-			"Create or overwrite a TEXT FILE, or create an EMPTY FOLDER with `type: folder`. For files, `path` is literal and MUST INCLUDE the desired extension such as `.md`; the tool does NOT add an omitted extension. Existing files are overwritten, but an existing folder at the path is rejected. Missing parent folders are created. `type` defaults to `file`.",
+			"Create or overwrite a TEXT FILE, or create an EMPTY FOLDER with `type: folder`. For files, `path` is literal and MUST INCLUDE the desired extension such as `.md`; the tool does NOT add an omitted extension. Existing files are overwritten, but an existing folder at the path is rejected. Missing parent folders are created. `type` defaults to `file`. A file result includes `size` and `modifiedAt` for the file after the write; `modifiedAt` is the last-modified time in UTC ISO-8601 format (null when unavailable).",
 		category: "vault_write",
 		mutates: true,
 		schema: {
@@ -106,12 +107,16 @@ export function writeTool(app: App, undo: UndoBuffer) {
 
 			undo.record({ path: p, before, after });
 
+			const stats = oaFileStatsAfterWrite(app, p, existing instanceof TFile ? existing : null, after.length);
+
 			return ok({
 				path: p,
 				type: "file",
 				created: before === null,
 				bytesBefore: before?.length ?? 0,
 				bytesAfter: after.length,
+				size: stats.size,
+				modifiedAt: stats.modifiedAt,
 			});
 		},
 	});

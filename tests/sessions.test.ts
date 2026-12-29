@@ -671,4 +671,58 @@ describe("loadStoredTurnsFile", () => {
 		expect(await adapter.read("sessions/session-a.corrupt-456.json")).toBe(JSON.stringify({ turns: null }));
 		expect(await adapter.read("sessions/session-a.json")).toBe(JSON.stringify({ turns: [] }));
 	});
+
+	it("keeps assistant bubbles, tool calls, and finishReason through the sanitiser", async () => {
+		const turns: StoredTurn[] = [
+			{
+				role: "assistant",
+				content: "Let me check.\n\nDone.",
+				thinking: "look first",
+				finishReason: "stop",
+				bubbles: [
+					{ kind: "text", text: "Let me check.", thinking: "look first" },
+					{ kind: "tools", text: "", toolIds: ["call-1"] },
+					{ kind: "text", text: "Done." },
+				],
+				toolCalls: [
+					{
+						id: "call-1",
+						name: "vault_list",
+						args: { glob: "*.md" },
+						mutates: false,
+						status: "ok",
+						result: { ok: true, value: { files: [{ path: "a.md" }] } },
+					},
+				],
+			},
+		];
+		const adapter = createMockAdapter({
+			"sessions/session-a.json": JSON.stringify({ turns }),
+		});
+
+		const result = await loadStoredTurnsFile({ adapter, path: "sessions/session-a.json", now: () => 1 });
+
+		expect(result.turns).toEqual(turns);
+		expect(adapter.write).not.toHaveBeenCalled();
+	});
+
+	it("drops malformed bubbles, tool calls, and finishReason while keeping the turn readable", async () => {
+		const adapter = createMockAdapter({
+			"sessions/session-a.json": JSON.stringify({
+				turns: [
+					{
+						role: "assistant",
+						content: "kept",
+						bubbles: [{ kind: "bogus", text: "x" }],
+						toolCalls: [{ id: 1, name: "vault_list", args: {} }],
+						finishReason: "nope",
+					},
+				],
+			}),
+		});
+
+		const result = await loadStoredTurnsFile({ adapter, path: "sessions/session-a.json", now: () => 2 });
+
+		expect(result.turns).toEqual([{ role: "assistant", content: "kept" }]);
+	});
 });

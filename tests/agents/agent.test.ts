@@ -58,6 +58,36 @@ function providerThatAlwaysCallsATool(toolName: string): { provider: ModelProvid
 	return { provider, streamCount: () => calls };
 }
 
+function providerThatCallsToolForSteps(
+	toolName: string,
+	toolSteps: number,
+): { provider: ModelProvider; streamCount: () => number } {
+	let calls = 0;
+	const provider: ModelProvider = {
+		stream: async function* () {
+			calls += 1;
+			if (calls <= toolSteps) {
+				yield {
+					kind: "tool_call_assembled" as const,
+					calls: [
+						{
+							id: `call-${calls}`,
+							name: toolName,
+							arguments: {},
+							rawArguments: "{}",
+						},
+					],
+				};
+				yield { kind: "done" as const, finishReason: "tool_calls" as const };
+			} else {
+				yield { kind: "text" as const, text: "done" };
+				yield { kind: "done" as const, finishReason: "stop" as const };
+			}
+		},
+	};
+	return { provider, streamCount: () => calls };
+}
+
 function providerThatReturns(
 	text: string,
 	finishReason: "stop" | "tool_calls" | "length" | "content_filter" | "unknown",
@@ -73,7 +103,7 @@ function providerThatReturns(
 async function collect(
 	agent: Agent,
 	provider: ModelProvider,
-	opts: { tools?: ToolRegistry; consent?: ConsentManager } = {},
+	opts: { tools?: ToolRegistry; consent?: ConsentManager; maxSteps?: number; sessionId?: string } = {},
 ): Promise<LoopEvent[]> {
 	const events: LoopEvent[] = [];
 	for await (const event of agent.run({
@@ -81,6 +111,8 @@ async function collect(
 		provider,
 		tools: opts.tools,
 		consent: opts.consent,
+		maxSteps: opts.maxSteps,
+		sessionId: opts.sessionId,
 	})) {
 		events.push(event);
 	}
@@ -280,7 +312,7 @@ describe("Agent runtime guards", () => {
 		expect(events.at(-1)).toEqual({ kind: "done", finishReason: "stop" });
 	});
 
-	it("stops after 8 steps when the model keeps calling tools", async () => {
+	it("stops after 8 steps when an explicit maxSteps cap is exhausted", async () => {
 		const registry = new ToolRegistry();
 		registry.register({
 			name: "vault_read",
@@ -293,10 +325,61 @@ describe("Agent runtime guards", () => {
 		const consent = new ConsentManager(() => ({ vault_read: "always", vault_write: "always", web: "always" }));
 		const { provider, streamCount } = providerThatAlwaysCallsATool("vault_read");
 
-		const events = await collect(new Agent(definition), provider, { tools: registry, consent });
+		const events = await collect(new Agent(definition), provider, {
+			tools: registry,
+			consent,
+			maxSteps: 8,
+		});
 
 		expect(events.filter((event) => event.kind === "tool_call_started")).toHaveLength(8);
 		expect(streamCount()).toBe(8);
+		expect(events.some((event) => event.kind === "cap_hit")).toBe(true);
+	});
+
+	it("runs more than 8 tool steps by default with no cap_hit", async () => {
+		const registry = new ToolRegistry();
+		registry.register({
+			name: "vault_read",
+			description: "Read",
+			schema: { type: "object", properties: {}, additionalProperties: false },
+			category: "vault_read",
+			mutates: false,
+			run: vi.fn(async () => ({ ok: true as const, value: null })),
+		} satisfies ToolDef);
+		const consent = new ConsentManager(() => ({ vault_read: "always", vault_write: "always", web: "always" }));
+		const { provider, streamCount } = providerThatCallsToolForSteps("vault_read", 12);
+
+		const events = await collect(new Agent(definition), provider, { tools: registry, consent });
+
+		expect(events.filter((event) => event.kind === "tool_call_started")).toHaveLength(12);
+		expect(streamCount()).toBe(13);
+		expect(events.some((event) => event.kind === "cap_hit")).toBe(false);
+		expect(events.at(-1)).toEqual({ kind: "done", finishReason: "stop" });
+	});
+
+	it.each([0, Number.NaN])("treats invalid maxSteps %s as unbounded", async (maxSteps) => {
+		const registry = new ToolRegistry();
+		registry.register({
+			name: "vault_read",
+			description: "Read",
+			schema: { type: "object", properties: {}, additionalProperties: false },
+			category: "vault_read",
+			mutates: false,
+			run: vi.fn(async () => ({ ok: true as const, value: null })),
+		} satisfies ToolDef);
+		const consent = new ConsentManager(() => ({ vault_read: "always", vault_write: "always", web: "always" }));
+		const { provider, streamCount } = providerThatCallsToolForSteps("vault_read", 3);
+
+		const events = await collect(new Agent(definition), provider, {
+			tools: registry,
+			consent,
+			maxSteps,
+		});
+
+		expect(events.filter((event) => event.kind === "tool_call_started")).toHaveLength(3);
+		expect(streamCount()).toBe(4);
+		expect(events.some((event) => event.kind === "cap_hit")).toBe(false);
+		expect(events.at(-1)).toEqual({ kind: "done", finishReason: "stop" });
 	});
 
 	it("reports the provider finish reason on the final done event", async () => {

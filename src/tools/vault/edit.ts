@@ -2,6 +2,7 @@ import { type App, TFile, TFolder } from "obsidian";
 import { type UndoBuffer } from "../../consent/undo";
 import { defineTool, fail, ok } from "../define";
 import { PathError, safeVaultPath } from "./path-safe";
+import { oaFileStatsAfterWrite } from "./timestamps";
 
 interface Args {
 	path: string;
@@ -14,7 +15,7 @@ export function editTool(app: App, undo: UndoBuffer) {
 	return defineTool<Args>({
 		name: "vault_edit",
 		description:
-			"Replace exact literal text in an EXISTING TEXT FILE. Folders are rejected. The edit is atomic: it counts exact, case-sensitive matches first and makes no change unless the count equals `occurrences` (default 1).",
+			"Replace exact literal text in an EXISTING TEXT FILE. Folders are rejected. The edit is atomic: it counts exact, case-sensitive matches first and makes no change unless the count equals `occurrences` (default 1). A successful result includes `size` and `modifiedAt` for the file after the edit; `modifiedAt` is the last-modified time in UTC ISO-8601 format (null when unavailable).",
 		category: "vault_write",
 		mutates: true,
 		schema: {
@@ -69,7 +70,8 @@ export function editTool(app: App, undo: UndoBuffer) {
 			await app.vault.modify(file, after);
 			undo.record({ path: p, before, after });
 
-			return ok({ path: p, replaced: count });
+			const stats = oaFileStatsAfterWrite(app, p, file, after.length);
+			return ok({ path: p, replaced: count, size: stats.size, modifiedAt: stats.modifiedAt });
 		},
 	});
 }

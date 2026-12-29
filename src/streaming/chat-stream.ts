@@ -29,14 +29,13 @@ function oaIsRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function oaParseArguments(raw: string): unknown {
-	let parsed: unknown;
+export function oaParseArguments(raw: string): unknown {
+	if (raw.trim().length === 0) return {};
 	try {
-		parsed = JSON.parse(raw);
+		return JSON.parse(raw);
 	} catch {
-		return {};
+		return { __parse_error: true, raw };
 	}
-	return oaIsRecord(parsed) ? parsed : {};
 }
 
 function oaNextFreeIndex(buffers: Map<number, OaToolCallBuffer>): number {
@@ -140,7 +139,11 @@ function oaRecordDelta(record: unknown, buffers: Map<number, OaToolCallBuffer>):
 
 	const out: OaStreamDelta = {};
 	if (typeof delta.content === "string" && delta.content.length > 0) out.content = delta.content;
-	if (typeof delta.reasoning === "string" && delta.reasoning.length > 0) out.reasoning = delta.reasoning;
+	if (typeof delta.reasoning === "string" && delta.reasoning.length > 0) {
+		out.reasoning = delta.reasoning;
+	} else if (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) {
+		out.reasoning = delta.reasoning_content;
+	}
 	if (Array.isArray(delta.reasoning_details) && delta.reasoning_details.length > 0) {
 		out.reasoningDetails = delta.reasoning_details as OaReasoningDetail[];
 	}
@@ -164,6 +167,35 @@ export async function* oaStreamChatDeltas(body: ReadableStream<Uint8Array>): Asy
 	const buffers = new Map<number, OaToolCallBuffer>();
 	let pending = "";
 	let stopped = false;
+	let toolCallsEmitted = false;
+
+	const flushToolCalls = (): OaStreamDelta | null => {
+		if (toolCallsEmitted) return null;
+		const calls = oaAssembledCalls(buffers);
+		if (calls.length === 0) return null;
+		toolCallsEmitted = true;
+		buffers.clear();
+		return { toolCalls: calls };
+	};
+
+	const processLine = (rawLine: string): { done: boolean; delta: OaStreamDelta | null } => {
+		const payload = oaDataPayload(rawLine.replace(/\r$/, ""));
+		if (payload === null) return { done: false, delta: null };
+		if (payload === "[DONE]") return { done: true, delta: null };
+		let record: unknown;
+		try {
+			record = JSON.parse(payload);
+		} catch {
+			return { done: false, delta: null };
+		}
+		const delta = oaRecordDelta(record, buffers);
+		if (delta?.toolCalls) {
+			toolCallsEmitted = true;
+			buffers.clear();
+		}
+		return { done: false, delta };
+	};
+
 	try {
 		while (!stopped) {
 			const chunk = await reader.read();
@@ -172,24 +204,26 @@ export async function* oaStreamChatDeltas(body: ReadableStream<Uint8Array>): Asy
 			for (;;) {
 				const newline = pending.indexOf("\n");
 				if (newline < 0) break;
-				const line = pending.slice(0, newline).replace(/\r$/, "");
+				const line = pending.slice(0, newline);
 				pending = pending.slice(newline + 1);
-				const payload = oaDataPayload(line);
-				if (payload === null) continue;
-				if (payload === "[DONE]") {
+				const result = processLine(line);
+				if (result.delta) yield result.delta;
+				if (result.done) {
 					stopped = true;
 					break;
 				}
-				let record: unknown;
-				try {
-					record = JSON.parse(payload);
-				} catch {
-					continue;
-				}
-				const delta = oaRecordDelta(record, buffers);
-				if (delta) yield delta;
 			}
 		}
+		if (!stopped) {
+			pending += decoder.decode();
+			if (pending.length > 0) {
+				const result = processLine(pending);
+				if (result.delta) yield result.delta;
+			}
+			pending = "";
+		}
+		const flushed = flushToolCalls();
+		if (flushed) yield flushed;
 	} finally {
 		reader.releaseLock();
 	}

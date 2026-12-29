@@ -1,6 +1,6 @@
 import type { PackCitation, PackRunTransparency } from "./packs/runtime";
 import type { PendingImage } from "./images/attachments";
-import type { GeneratedImage } from "./types";
+import type { FinishReason, GeneratedImage, ToolResult } from "./types";
 import { oaSanitizeGeneratedImages } from "./tools/image-generate";
 
 export interface SessionMeta {
@@ -65,6 +65,32 @@ export interface StoredPackTurnData {
 export type StoredPackTurnTransparency = PackRunTransparency;
 export type StoredPackCitation = PackCitation;
 
+export type StoredAssistantBubbleKind = "pending" | "text" | "tools";
+
+export interface StoredAssistantBubble {
+	kind: StoredAssistantBubbleKind;
+	text: string;
+	toolIds?: string[];
+	thinking?: string;
+}
+
+export type StoredToolCallStatus =
+	| "running"
+	| "awaiting-consent"
+	| "ok"
+	| "error"
+	| "denied"
+	| "refused-category";
+
+export interface StoredToolCall {
+	id: string;
+	name: string;
+	args: unknown;
+	mutates?: boolean;
+	status?: StoredToolCallStatus;
+	result?: ToolResult;
+}
+
 export interface StoredTurn {
 	role: "user" | "assistant";
 	content: string;
@@ -72,6 +98,9 @@ export interface StoredTurn {
 	generatedImages?: GeneratedImage[];
 	thinking?: string;
 	packTurn?: StoredPackTurnData;
+	bubbles?: StoredAssistantBubble[];
+	toolCalls?: StoredToolCall[];
+	finishReason?: FinishReason;
 }
 
 export interface SessionRecoveryState {
@@ -350,19 +379,130 @@ function sanitizeStoredTurns(turns: unknown[]): StoredTurn[] {
 
 function sanitizeStoredTurn(turn: unknown): StoredTurn {
 	if (!turn || typeof turn !== "object") return turn as StoredTurn;
-	const packTurn = (turn as { packTurn?: unknown }).packTurn;
+	const record = turn as StoredTurn & Record<string, unknown>;
+	const packTurn = record.packTurn;
 	const hasGeneratedImages = Object.prototype.hasOwnProperty.call(turn, "generatedImages");
-	if ((!packTurn || typeof packTurn !== "object") && !hasGeneratedImages) return turn as StoredTurn;
-	const result = { ...(turn as StoredTurn) };
+	const hasBubbles = Object.prototype.hasOwnProperty.call(turn, "bubbles");
+	const hasToolCalls = Object.prototype.hasOwnProperty.call(turn, "toolCalls");
+	const hasFinishReason = Object.prototype.hasOwnProperty.call(turn, "finishReason");
+	if (
+		(!packTurn || typeof packTurn !== "object") &&
+		!hasGeneratedImages &&
+		!hasBubbles &&
+		!hasToolCalls &&
+		!hasFinishReason
+	) {
+		return turn as StoredTurn;
+	}
+	const result = { ...record };
 	if (packTurn && typeof packTurn === "object") {
 		result.packTurn = sanitizeStoredPackTurn(packTurn);
 	}
 	if (hasGeneratedImages) {
-		result.generatedImages = oaSanitizeGeneratedImages(
-			(turn as { generatedImages?: unknown }).generatedImages,
-		);
+		result.generatedImages = oaSanitizeGeneratedImages(record.generatedImages);
+	}
+	if (hasBubbles) {
+		const bubbles = sanitizeStoredBubbles(record.bubbles);
+		if (bubbles === undefined) delete result.bubbles;
+		else result.bubbles = bubbles;
+	}
+	if (hasToolCalls) {
+		const toolCalls = sanitizeStoredToolCalls(record.toolCalls);
+		if (toolCalls === undefined) delete result.toolCalls;
+		else result.toolCalls = toolCalls;
+	}
+	if (hasFinishReason) {
+		const finishReason = sanitizeFinishReason(record.finishReason);
+		if (finishReason === undefined) delete result.finishReason;
+		else result.finishReason = finishReason;
 	}
 	return result;
+}
+
+function sanitizeStoredBubbles(value: unknown): StoredAssistantBubble[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const bubbles: StoredAssistantBubble[] = [];
+	for (const item of value) {
+		if (!isRecord(item)) return undefined;
+		const kind = item.kind;
+		if (kind !== "pending" && kind !== "text" && kind !== "tools") return undefined;
+		if (typeof item.text !== "string") return undefined;
+		const bubble: StoredAssistantBubble = { kind, text: item.text };
+		if (item.toolIds !== undefined) {
+			if (!Array.isArray(item.toolIds) || !item.toolIds.every((id) => typeof id === "string")) return undefined;
+			bubble.toolIds = [...item.toolIds];
+		}
+		if (item.thinking !== undefined) {
+			if (typeof item.thinking !== "string") return undefined;
+			bubble.thinking = item.thinking;
+		}
+		bubbles.push(bubble);
+	}
+	return bubbles;
+}
+
+function sanitizeStoredToolCalls(value: unknown): StoredToolCall[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const calls: StoredToolCall[] = [];
+	for (const item of value) {
+		if (!isRecord(item)) return undefined;
+		if (typeof item.id !== "string" || typeof item.name !== "string") return undefined;
+		const call: StoredToolCall = { id: item.id, name: item.name, args: item.args === undefined ? null : item.args };
+		if (item.mutates !== undefined) {
+			if (typeof item.mutates !== "boolean") return undefined;
+			call.mutates = item.mutates;
+		}
+		if (item.status !== undefined) {
+			const status = sanitizeStoredToolStatus(item.status);
+			if (status === undefined) return undefined;
+			call.status = status;
+		}
+		if (item.result !== undefined) {
+			const result = sanitizeStoredToolResult(item.result);
+			if (result === undefined) return undefined;
+			call.result = result;
+		}
+		calls.push(call);
+	}
+	return calls;
+}
+
+function sanitizeStoredToolStatus(value: unknown): StoredToolCallStatus | undefined {
+	if (
+		value === "running" ||
+		value === "awaiting-consent" ||
+		value === "ok" ||
+		value === "error" ||
+		value === "denied" ||
+		value === "refused-category"
+	) {
+		return value;
+	}
+	return undefined;
+}
+
+function sanitizeStoredToolResult(value: unknown): ToolResult | undefined {
+	if (!isRecord(value) || typeof value.ok !== "boolean") return undefined;
+	if (value.ok) return { ok: true, value: value.value };
+	if (typeof value.error !== "string") return undefined;
+	return {
+		ok: false,
+		error: value.error,
+		...(value.details !== undefined ? { details: value.details } : {}),
+	};
+}
+
+function sanitizeFinishReason(value: unknown): FinishReason | undefined {
+	if (
+		value === "stop" ||
+		value === "tool_calls" ||
+		value === "length" ||
+		value === "content_filter" ||
+		value === "unknown"
+	) {
+		return value;
+	}
+	return undefined;
 }
 
 function sanitizeStoredPackTurn(turn: unknown): StoredPackTurnData {

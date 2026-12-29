@@ -27,6 +27,35 @@ describe("validateArgs pattern", () => {
 	});
 });
 
+describe("validateArgs parse error sentinel", () => {
+	it("reports invalid JSON before required-field errors", () => {
+		const result = validateArgs(
+			{ __parse_error: true, raw: '{"path":' },
+			schema({ required: ["name"] }),
+		);
+		expect(result.ok).toBe(false);
+		if (result.ok) return;
+		expect(result.error).toContain("not valid JSON");
+		expect(result.error).toContain('{"path":');
+		expect(result.error).not.toContain("missing required field");
+	});
+
+	it("bounds the raw string in the parse error message", () => {
+		const raw = "x".repeat(1000);
+		const result = validateArgs({ __parse_error: true, raw }, schema());
+		expect(result.ok).toBe(false);
+		if (result.ok) return;
+		expect(result.error.length).toBeLessThan(300);
+	});
+
+	it("ignores a non-boolean __parse_error field", () => {
+		expect(validateArgs({ __parse_error: false, raw: "x" }, schema())).toEqual({
+			ok: true,
+			value: { __parse_error: false, raw: "x" },
+		});
+	});
+});
+
 describe("validateArgs unknown fields", () => {
 	it("silently ignores unknown fields when additionalProperties is not declared", () => {
 		expect(validateArgs({ name: "cat", extra: true }, schema())).toEqual({

@@ -214,4 +214,87 @@ describe("runTurn", () => {
 		expect(events.some((event) => event.kind === "tool_call_finished" && event.result.ok === false)).toBe(false);
 		expect(events.at(-1)).toEqual({ kind: "done", finishReason: "stop" });
 	});
+
+	it("tells the model to use modifiedAt before re-reading or overwriting a file", async () => {
+		const provider: ModelProvider = {
+			stream: async function* () {
+				yield { kind: "text" as const, text: "Ready" };
+				yield { kind: "done" as const, finishReason: "stop" as const };
+			},
+		};
+		let systemContent = "";
+		const capturing: ModelProvider = {
+			stream: async function* (messages, opts) {
+				const systemMessage = messages[0];
+				systemContent = typeof systemMessage?.content === "string" ? systemMessage.content : "";
+				yield* provider.stream(messages, opts);
+			},
+		};
+
+		for await (const event of runTurn([{ role: "user", content: "Hello" }], capturing)) {
+			void event;
+		}
+
+		expect(systemContent).toContain("modifiedAt");
+		expect(systemContent).toContain("Do not re-read a file whose content is already in the conversation");
+		expect(systemContent).toContain("check its current modifiedAt with vault_metadata or vault_list");
+		expect(systemContent).toContain("Re-read the file only when the timestamp changed");
+	});
+
+	it("forwards sessionId to the consent manager", async () => {
+		const registry = new ToolRegistry();
+		registry.register({
+			name: "vault_write",
+			description: "Write a note",
+			schema: {
+				type: "object",
+				properties: { path: { type: "string" }, content: { type: "string" } },
+				required: ["path", "content"],
+				additionalProperties: false,
+			},
+			category: "vault_write",
+			mutates: true,
+			run: vi.fn(async () => ({ ok: true as const, value: null })),
+		} satisfies ToolDef<{ path: string; content: string }>);
+		const requestApproval = vi.fn(async () => true);
+		const consent = {
+			isRefused: () => false,
+			requestApproval,
+		} as unknown as ConsentManager;
+		let streamCount = 0;
+		const provider: ModelProvider = {
+			stream: async function* () {
+				if (streamCount++ === 0) {
+					yield {
+						kind: "tool_call_assembled" as const,
+						calls: [
+							{
+								id: "call-1",
+								name: "vault_write",
+								arguments: { path: "Notes/a.md", content: "Alpha" },
+								rawArguments: '{"path":"Notes/a.md","content":"Alpha"}',
+							},
+						],
+					};
+					yield { kind: "done" as const, finishReason: "tool_calls" as const };
+					return;
+				}
+				yield { kind: "text" as const, text: "Saved" };
+				yield { kind: "done" as const, finishReason: "stop" as const };
+			},
+		};
+
+		for await (const event of runTurn([{ role: "user", content: "Write this" }], provider, {
+			tools: registry,
+			consent,
+			sessionId: "session-alpha",
+		})) {
+			void event;
+		}
+
+		expect(requestApproval).toHaveBeenCalledTimes(1);
+		const calls = requestApproval.mock.calls as unknown as Array<[unknown, unknown, string, string]>;
+		expect(calls[0]?.[2]).toBe("call-1");
+		expect(calls[0]?.[3]).toBe("session-alpha");
+	});
 });

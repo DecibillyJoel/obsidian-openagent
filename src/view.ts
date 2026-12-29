@@ -1,4 +1,4 @@
-import { type App, htmlToMarkdown, ItemView, MarkdownRenderer, Modal, Notice, TFile, WorkspaceLeaf } from "obsidian";
+import { type App, Component, htmlToMarkdown, ItemView, MarkdownRenderer, Modal, Notice, TFile, WorkspaceLeaf } from "obsidian";
 import type { ConsentChoice, ConsentManager } from "./consent/manager";
 import type { UndoBuffer } from "./consent/undo";
 import { diffLines, type DiffRow } from "./consent/diff";
@@ -33,9 +33,11 @@ import { oaPaintModelSelect, type ModelSelectPseudoOption } from "./models/selec
 import type {
 	SessionMeta,
 	SessionStore,
+	StoredAssistantBubble,
 	StoredPackClaim,
 	StoredPackProgressStep,
 	StoredPackTurnData,
+	StoredToolCall,
 	StoredTurn,
 } from "./sessions";
 import { splitFrontmatter, mergeFrontmatter, stitchFrontmatter } from "./tools/vault/frontmatter";
@@ -43,7 +45,7 @@ import type { ToolRegistry } from "./tools/registry";
 import { oaSanitizeGeneratedImages } from "./tools/image-generate";
 import { runWithTimeout, ToolTimeoutError, DEFAULT_TOOL_TIMEOUT_MS } from "./tools/timeout";
 import { validateArgs } from "./tools/validate";
-import { AuthError, type ChatMessage, NetworkError, ProviderError, RateLimitError, type ToolResult, type ConversationImageReference, type FinishReason, type GeneratedImage } from "./types";
+import { AuthError, type ChatContentPart, type ChatMessage, NetworkError, ProviderError, RateLimitError, type ToolCallSpec, type ToolResult, type ConversationImageReference, type FinishReason, type GeneratedImage } from "./types";
 
 export const CHAT_VIEW_TYPE = "open-agent-chat";
 
@@ -104,12 +106,68 @@ interface ToolCallRecord {
 
 type AssistantSegment = { kind: "text"; text: string } | { kind: "tool"; id: string };
 
+export type AssistantBubbleKind = "pending" | "text" | "tools";
+
+export interface AssistantBubble {
+	id: string;
+	kind: AssistantBubbleKind;
+	text: string;
+	toolIds: string[];
+	thinking?: string;
+}
+
+interface LiveRegion {
+	id: string;
+	target: HTMLElement;
+	text: string;
+	version: number;
+	renderedVersion: number;
+	renderedStreaming: boolean;
+	streaming: boolean;
+	rendering: boolean;
+	renderPromise: Promise<void> | null;
+	timer: number | null;
+	lastRenderAt: number;
+	component: Component | null;
+	pendingComponent: Component | null;
+	destroyed: boolean;
+}
+
+interface AssistantTurnDom {
+	row: HTMLElement;
+	bubbles: Map<string, HTMLElement>;
+	headerRow?: HTMLElement;
+	imagesEl: HTMLElement | null;
+	noticeEl: HTMLElement | null;
+	thinkingWrap?: HTMLElement | null;
+	packRow?: HTMLElement;
+}
+
+const STICKY_SCROLL_THRESHOLD_PX = 32;
+const LIVE_RENDER_THROTTLE_MS = 50;
+
+/** Use the window timer when present, and the host timer elsewhere. */
+function oaSetTimeout(callback: () => void, delayMs: number): number {
+	const host = (typeof window !== "undefined" ? window : globalThis) as unknown as {
+		setTimeout: (cb: () => void, ms?: number) => number;
+	};
+	return host.setTimeout(callback, delayMs);
+}
+
+function oaClearTimeout(handle: number): void {
+	const host = (typeof window !== "undefined" ? window : globalThis) as unknown as {
+		clearTimeout: (value: number) => void;
+	};
+	host.clearTimeout(handle);
+}
+
 interface UiTurn {
 	role: "user" | "assistant";
 	content: string; // user turns only
 	images?: PendingImage[]; // user turns: image attachments sent with the message
 	generatedImages?: GeneratedImage[]; // assistant turns: images generated into the vault during the turn
 	segments: AssistantSegment[]; // assistant turns: text and tool cards in order
+	bubbles?: AssistantBubble[]; // assistant turns: ordered chat bubbles for streaming and final render
 	toolCallMap: Record<string, ToolCallRecord>; // assistant turns: looked up by id
 	thinking: boolean; // true until first content arrives
 	thinkingLabel?: string; // optional context label shown inside the thinking indicator
@@ -121,6 +179,7 @@ interface UiTurn {
 	authError?: boolean;
 	capHit?: boolean;
 	packTurn?: StoredPackTurnData;
+	pendingWhitespace?: string;
 }
 
 export interface ChatViewDeps {
@@ -186,12 +245,24 @@ export class ChatView extends ItemView {
 	// Render debounce state
 	private renderDebounceTimer: number | null = null;
 	private lastRenderTime = 0;
-	// Streaming text cache: lets a text delta repaint one body element instead of rebuilding.
-	private readonly textBodyEls = new Map<AssistantSegment, HTMLElement>();
+
+	// Live bubble rendering state (streaming markdown, stable DOM patches)
+	private readonly liveRegions = new Map<string, LiveRegion>();
+	private readonly turnDomEls = new Map<UiTurn, AssistantTurnDom>();
+	private readonly bubbleEls = new Map<string, HTMLElement>();
+	private readonly bubbleBodyEls = new Map<string, HTMLElement>();
+	private readonly bubbleThinkingEls = new Map<string, HTMLElement>();
+	private readonly bubbleThoughtToggleEls = new Map<string, HTMLElement>();
+	private readonly bubbleThoughtContentEls = new Map<string, HTMLElement>();
+	private readonly toolCardEls = new Map<string, HTMLElement>();
+	private readonly thinkingExpanded = new Map<string, boolean>();
+	private readonly segmentBubbleIds = new WeakMap<AssistantSegment, string>();
+	private readonly ephemeralTurnBubbleIds = new WeakMap<UiTurn, string>();
+	private autoScrollEnabled = true;
+	private bubbleSeq = 0;
 
 	// Panel state
 	private sessionsPanelVisible = false;
-	private thinkingHidden = true;
 	private availablePacks: AgentPack[] = [];
 	private activePackError: string | null = null;
 	private readonly packExpandedStepId = new WeakMap<StoredPackTurnData, string | null>();
@@ -271,6 +342,7 @@ export class ChatView extends ItemView {
 		this.buildHeader(root);
 		this.transcriptEl = root.createDiv({ cls: "open-agent-transcript" });
 		this.transcriptEl.addEventListener("copy", (event) => this.handleTranscriptCopy(event));
+		this.transcriptEl.addEventListener("scroll", () => this.handleTranscriptScroll(), { passive: true });
 		root.addEventListener("dragover", (event) => {
 			if (!event.dataTransfer) return;
 			const hasImage = Array.from(event.dataTransfer.items).some(
@@ -344,21 +416,51 @@ export class ChatView extends ItemView {
 		this.refreshConfiguredState();
 		void this.populateModelDatalist();
 		void this.refreshPacks();
-		this.renderTranscript();
+		this.renderTranscript(true);
 		return Promise.resolve();
 	}
 
 	onClose(): Promise<void> {
 		window.removeEventListener("open-agent:settings-changed", this.boundOnSettingsChanged);
+		this.clearRenderState();
 		this.cancelInFlight();
+		this.deps.consent.cancelPendingConsent();
 		this.deps.consent.resetSession();
 		this.deps.undo.clear();
 		return Promise.resolve();
 	}
 
+	/** Stop timers, live markdown renderers, and child components owned by the view. */
+	private clearRenderState(): void {
+		if (this.renderDebounceTimer !== null) {
+			window.clearTimeout(this.renderDebounceTimer);
+			this.renderDebounceTimer = null;
+		}
+		for (const region of this.liveRegions.values()) {
+			region.destroyed = true;
+			if (region.timer !== null) {
+				oaClearTimeout(region.timer);
+				region.timer = null;
+			}
+			region.component?.unload();
+			region.component = null;
+			region.pendingComponent?.unload();
+			region.pendingComponent = null;
+		}
+		this.liveRegions.clear();
+		this.turnDomEls.clear();
+		this.bubbleEls.clear();
+		this.bubbleBodyEls.clear();
+		this.bubbleThinkingEls.clear();
+		this.bubbleThoughtToggleEls.clear();
+		this.bubbleThoughtContentEls.clear();
+		this.toolCardEls.clear();
+	}
+
 	cancelInFlight(): void {
 		for (const ctrl of this.inFlights.values()) ctrl.abort();
 		this.inFlights.clear();
+		this.stoppingSessions.clear();
 	}
 
 	// ─── Header ──────────────────────────────────────────────────────────────
@@ -545,11 +647,13 @@ export class ChatView extends ItemView {
 	private async createSession(): Promise<void> {
 		await this.deps.sessionStore.create();
 		this.turns = [];
+		this.editingTurnIndex = null;
+		this.editingText = "";
 		this.pendingImages = [];
 		this.renderPendingImages();
 		this.deps.undo.clear();
 		this.refreshHeader();
-		this.renderTranscript();
+		this.renderTranscript(true);
 	}
 
 	private async deleteActiveSession(): Promise<void> {
@@ -564,11 +668,13 @@ export class ChatView extends ItemView {
 		await this.deps.sessionStore.delete(id);
 		const session = this.deps.sessionStore.getActive();
 		this.turns = await this.storedToUiTurns(session.turns);
+		this.editingTurnIndex = null;
+		this.editingText = "";
 		this.pendingImages = [];
 		this.renderPendingImages();
 		this.deps.undo.clear();
 		this.refreshHeader();
-		this.renderTranscript();
+		this.renderTranscript(true);
 	}
 
 	private async handleModeChange(): Promise<void> {
@@ -782,12 +888,14 @@ export class ChatView extends ItemView {
 		const session = this.deps.sessionStore.getActive();
 		// Prefer live in-memory turns (stream still running) over stale stored state
 		this.turns = this.liveTurns.get(sessionId) ?? (await this.storedToUiTurns(session.turns));
+		this.editingTurnIndex = null;
+		this.editingText = "";
 		this.pendingImages = [];
 		this.renderPendingImages();
 		this.deps.undo.clear();
 		this.refreshHeader();
 		this.refreshBusyState();
-		this.renderTranscript();
+		this.renderTranscript(true);
 	}
 
 	private async populateModelDatalist(): Promise<void> {
@@ -855,6 +963,7 @@ export class ChatView extends ItemView {
 						generatedImages: oaSanitizeGeneratedImages(st.generatedImages),
 					} as UiTurn;
 				}
+				if (st.bubbles || st.toolCalls) return this.storedAssistantToUiTurn(st);
 				return {
 					role: "assistant",
 					content: "",
@@ -862,10 +971,70 @@ export class ChatView extends ItemView {
 					toolCallMap: {},
 					thinking: false,
 					thinkingContent: st.thinking,
+					...(st.finishReason !== undefined ? { finishReason: st.finishReason } : {}),
 					generatedImages: oaSanitizeGeneratedImages(st.generatedImages),
 				} as UiTurn;
 			}),
 		);
+	}
+
+	/** Rebuild an assistant turn that stored ordered bubbles and tool call records. */
+	private storedAssistantToUiTurn(st: StoredTurn): UiTurn {
+		const toolCallMap: Record<string, ToolCallRecord> = {};
+		for (const call of st.toolCalls ?? []) {
+			const status: ToolCallRecord["status"] =
+				call.status ?? (call.result ? (call.result.ok ? "ok" : "error") : "error");
+			toolCallMap[call.id] = {
+				id: call.id,
+				name: call.name,
+				args: call.args,
+				mutates: call.mutates === true,
+				status,
+				...(call.result ? { result: call.result } : {}),
+			};
+		}
+		const bubbles: AssistantBubble[] = [];
+		const segments: AssistantSegment[] = [];
+		for (const storedBubble of st.bubbles ?? []) {
+			const bubble: AssistantBubble = {
+				id: this.nextBubbleId(),
+				kind: storedBubble.kind,
+				text: storedBubble.text,
+				toolIds: [...(storedBubble.toolIds ?? [])],
+			};
+			if (storedBubble.thinking) bubble.thinking = storedBubble.thinking;
+			bubbles.push(bubble);
+			if (bubble.kind === "text") {
+				if (bubble.text.length > 0) segments.push({ kind: "text", text: bubble.text });
+			} else if (bubble.kind === "tools") {
+				for (const id of bubble.toolIds) segments.push({ kind: "tool", id });
+			}
+		}
+		if (bubbles.length === 0) {
+			const toolIds = Object.keys(toolCallMap);
+			if (toolIds.length > 0) {
+				bubbles.push({ id: this.nextBubbleId(), kind: "tools", text: "", toolIds });
+				for (const id of toolIds) segments.push({ kind: "tool", id });
+			}
+		}
+		if (st.content.trim().length > 0 && !bubbles.some((bubble) => bubble.kind === "text")) {
+			bubbles.push({ id: this.nextBubbleId(), kind: "text", text: st.content, toolIds: [] });
+			segments.push({ kind: "text", text: st.content });
+		}
+		if (st.thinking && !bubbles.some((bubble) => (bubble.thinking ?? "").length > 0) && bubbles.length > 0) {
+			bubbles[0].thinking = st.thinking;
+		}
+		return {
+			role: "assistant",
+			content: "",
+			segments,
+			bubbles,
+			toolCallMap,
+			thinking: false,
+			thinkingContent: st.thinking,
+			...(st.finishReason !== undefined ? { finishReason: st.finishReason } : {}),
+			generatedImages: oaSanitizeGeneratedImages(st.generatedImages),
+		};
 	}
 
 	private uiToStoredTurns(turns: UiTurn[]): StoredTurn[] {
@@ -888,19 +1057,142 @@ export class ChatView extends ItemView {
 				const text = t.segments
 					.filter((s): s is { kind: "text"; text: string } => s.kind === "text")
 					.map((s) => s.text)
-					.join("");
+					.join("\n\n");
 				const thinking = t.thinkingContent?.trim() ?? "";
-				if (text.length > 0 || t.generatedImages?.length || thinking.length > 0) {
+				const bubbles = t.bubbles ?? this.bubblesForTurn(t);
+				const hasTools = bubbles.some((bubble) => bubble.kind === "tools" && bubble.toolIds.length > 0);
+				const storedBubbles: StoredAssistantBubble[] | undefined =
+					hasTools || bubbles.length > 1
+						? bubbles.map((bubble) => ({
+							kind: bubble.kind,
+							text: bubble.text,
+							...(bubble.toolIds.length > 0 ? { toolIds: [...bubble.toolIds] } : {}),
+							...(bubble.thinking && bubble.thinking.length > 0 ? { thinking: bubble.thinking } : {}),
+						}))
+						: undefined;
+				const storedToolCalls: StoredToolCall[] = [];
+				for (const bubble of bubbles) {
+					if (bubble.kind !== "tools") continue;
+					for (const id of bubble.toolIds) {
+						const record = t.toolCallMap[id];
+						if (!record) continue;
+						storedToolCalls.push({
+							id: record.id,
+							name: record.name,
+							args: record.args,
+							mutates: record.mutates,
+							status: record.status,
+							...(record.result ? { result: record.result } : {}),
+						});
+					}
+				}
+				if (
+					text.length > 0 ||
+					t.generatedImages?.length ||
+					thinking.length > 0 ||
+					t.finishReason !== undefined ||
+					storedBubbles !== undefined ||
+					storedToolCalls.length > 0
+				) {
 					result.push({
 						role: "assistant",
 						content: text,
 						...(thinking.length > 0 ? { thinking } : {}),
+						...(t.finishReason !== undefined ? { finishReason: t.finishReason } : {}),
+						...(storedBubbles !== undefined ? { bubbles: storedBubbles } : {}),
+						...(storedToolCalls.length > 0 ? { toolCalls: storedToolCalls } : {}),
 						...generatedImages,
 					});
 				}
 			}
 		}
 		return result;
+	}
+
+	/**
+	 * Build the full ChatMessage history from every turn in order.
+	 * User images are capped with oaCapConversationImages. Assistant turns replay
+	 * text and tool calls in their original order, and every tool call gets a
+	 * matching tool message. An unfinished tool call gets a synthetic error result.
+	 */
+	private buildConversationMessages(turns: UiTurn[], skip?: UiTurn): ChatMessage[] {
+		const messages: ChatMessage[] = [];
+		const userImages: PendingImage[] = [];
+		for (const turn of turns) {
+			if (turn === skip || turn.role !== "user") continue;
+			for (const image of turn.images ?? []) {
+				if (typeof image.url === "string") userImages.push(image);
+			}
+		}
+		const keptImages = new Set(oaCapConversationImages(userImages));
+		const pushUserMessage = (content: string | ChatContentPart[]): void => {
+			const last = messages[messages.length - 1];
+			if (last && last.role === "user") {
+				last.content = oaMergeUserContent(last.content, content);
+				return;
+			}
+			messages.push({ role: "user", content });
+		};
+		for (const turn of turns) {
+			if (turn === skip) continue;
+			if (turn.role === "user") {
+				const images = (turn.images ?? []).filter(
+					(image) => typeof image.url !== "string" || keptImages.has(image),
+				);
+				const content = oaMultimodalContent(turn.content, images);
+				if (typeof content === "string" && content.length === 0) continue;
+				pushUserMessage(content);
+				continue;
+			}
+			this.appendAssistantHistory(messages, turn);
+		}
+		return messages;
+	}
+
+	private appendAssistantHistory(messages: ChatMessage[], turn: UiTurn): void {
+		const note = oaGeneratedImagesNote(turn.generatedImages ?? []);
+		if (turn.packTurn) {
+			const answer = oaJoinAssistantNote(oaPackTurnAnswer(turn.packTurn), note);
+			if (answer.length > 0) messages.push({ role: "assistant", content: answer });
+			return;
+		}
+		let textParts: string[] = [];
+		let toolIds: string[] = [];
+		const flushTools = (): void => {
+			const records = toolIds
+				.map((id) => turn.toolCallMap[id])
+				.filter((record): record is ToolCallRecord => Boolean(record));
+			toolIds = [];
+			if (records.length === 0) return;
+			const content = textParts.join("\n\n");
+			textParts = [];
+			const toolCalls: ToolCallSpec[] = records.map((record) => ({
+				id: record.id,
+				type: "function",
+				function: { name: record.name, arguments: oaSerializeToolArgs(record.args) },
+			}));
+			messages.push({ role: "assistant", content, tool_calls: toolCalls });
+			for (const record of records) {
+				const result = record.result ?? OA_INTERRUPTED_TOOL_RESULT;
+				messages.push({
+					role: "tool",
+					tool_call_id: record.id,
+					name: record.name,
+					content: JSON.stringify(result),
+				});
+			}
+		};
+		for (const segment of turn.segments) {
+			if (segment.kind === "text") {
+				if (toolIds.length > 0) flushTools();
+				if (segment.text.length > 0) textParts.push(segment.text);
+				continue;
+			}
+			toolIds.push(segment.id);
+		}
+		if (toolIds.length > 0) flushTools();
+		const content = oaJoinAssistantNote(textParts.join("\n\n"), note);
+		if (content.trim().length > 0) messages.push({ role: "assistant", content });
 	}
 
 	private getConversationImages(turns: UiTurn[] = this.turns): ConversationImageReference[] {
@@ -971,8 +1263,17 @@ export class ChatView extends ItemView {
 		if (this.imageInputEl) this.imageInputEl.disabled = busy || packMode;
 		this.sendBtn.textContent = packMode ? "Run research" : "Send";
 		this.stopBtn.textContent = stopping ? "Stopping..." : "Stop";
+		this.syncTranscriptButtonState(busy);
 		if (this.sessionsPanelVisible) {
 			this.refreshSessionsList(this.sessionsSearchEl.value);
+		}
+	}
+
+	private syncTranscriptButtonState(busy: boolean): void {
+		const root = this.transcriptEl as unknown as { querySelectorAll?: (selector: string) => ArrayLike<HTMLButtonElement> };
+		if (typeof root?.querySelectorAll !== "function") return;
+		for (const button of Array.from(root.querySelectorAll(".open-agent-turn-edit-btn"))) {
+			button.disabled = busy;
 		}
 	}
 
@@ -1001,15 +1302,24 @@ export class ChatView extends ItemView {
 		const imageModel = this.getImageModelForSend(settings);
 		const isFirstMessage = session.turns.length === 0 && session.title === "New chat";
 
-		this.turns.push({
+		const userTurn: UiTurn = {
 			role: "user",
 			content: text,
 			images: images.length > 0 ? images : undefined,
 			segments: [],
 			toolCallMap: {},
 			thinking: false,
-		});
-		const assistantTurn: UiTurn = { role: "assistant", content: "", segments: [], toolCallMap: {}, thinking: true, generatedImages: [] };
+		};
+		this.turns.push(userTurn);
+		const assistantTurn: UiTurn = {
+			role: "assistant",
+			content: "",
+			segments: [],
+			bubbles: [this.makeBubble("pending")],
+			toolCallMap: {},
+			thinking: true,
+			generatedImages: [],
+		};
 		this.turns.push(assistantTurn);
 		// Snapshot the turns array reference so the finally block always saves to the right session
 		// even if this.turns is replaced by a session switch mid-flight.
@@ -1021,11 +1331,14 @@ export class ChatView extends ItemView {
 		// Mark session busy immediately — before any awaits — so the input is disabled and
 		// a second Send press cannot race with the in-progress request.
 		const ctrl = new AbortController();
+		this.editingTurnIndex = null;
+		this.editingText = "";
 		this.stoppingSessions.delete(sessionId);
 		this.inFlights.set(sessionId, ctrl);
 		this.liveTurns.set(sessionId, turnSnapshot);
 		this.refreshBusyState();
-		this.renderTranscript();
+		this.appendTurnDom(userTurn);
+		this.appendTurnDom(assistantTurn);
 
 		// Read model directly from input element to catch values not yet flushed via change event.
 		const inputModel = this.modelInputEl.value.trim();
@@ -1048,26 +1361,8 @@ export class ChatView extends ItemView {
 			model,
 		});
 
-		// Build the message history from prior user/assistant exchanges (skip the placeholder assistantTurn).
-		const messages: ChatMessage[] = [];
-		for (const t of turnSnapshot) {
-			if (t === assistantTurn) continue;
-			if (t.role === "user") {
-				messages.push({ role: "user", content: oaMultimodalContent(t.content, t.images) });
-			} else if (t.role === "assistant") {
-				const assistantText = t.segments
-					.filter((s): s is { kind: "text"; text: string } => s.kind === "text")
-					.map((s) => s.text)
-					.join("");
-				const generatedImages = t.generatedImages ?? [];
-				const content =
-					assistantText +
-					(generatedImages.length > 0
-						? `${assistantText ? "\n\n" : ""}Images shown in chat and available in the vault:\n${generatedImages.map((i) => `- ${i.path}`).join("\n")}`
-						: "");
-				if (content.length > 0) messages.push({ role: "assistant", content });
-			}
-		}
+		// Build the message history from every prior turn (skip the placeholder assistantTurn).
+		const messages = this.buildConversationMessages(turnSnapshot, assistantTurn);
 
 		// Persist the user message immediately so switching back to this session
 		// shows the question even while the stream is still in-flight.
@@ -1080,6 +1375,7 @@ export class ChatView extends ItemView {
 			for await (const ev of runTurn(messages, provider, {
 				signal: ctrl.signal,
 				systemPrompt: settings.systemPrompt,
+				sessionId,
 				tools: this.deps.tools,
 				consent: this.deps.consent,
 				resolveToolImages: (_name, result) => oaResolveToolImages(this.app, result),
@@ -1087,21 +1383,22 @@ export class ChatView extends ItemView {
 				getImageModel: () => imageModel,
 			})) {
 				if (ev.kind === "thinking_text") {
-					assistantTurn.thinkingContent = (assistantTurn.thinkingContent ?? "") + ev.text;
-					if (this.turns.includes(assistantTurn)) this.scheduleRender();
+					if (assistantTurn.thinkingLabel?.startsWith("Processing ")) {
+						assistantTurn.thinkingLabel = undefined;
+					}
+					this.applyThinkingDelta(assistantTurn, ev.text);
+					if (this.turns.includes(assistantTurn) && assistantTurn.thinking) {
+						this.patchTurnThinking(assistantTurn);
+					}
 					continue;
 				} else if (ev.kind === "text") {
 					if (ev.degraded) assistantTurn.degraded = true;
 					assistantTurn.thinking = false;
 					assistantTurn.thinkingLabel = undefined;
-					const lastSeg = assistantTurn.segments[assistantTurn.segments.length - 1];
-					if (lastSeg?.kind === "text") {
-						lastSeg.text += ev.text;
-					} else {
-						assistantTurn.segments.push({ kind: "text", text: ev.text });
+					this.applyTextDelta(assistantTurn, ev.text);
+					if (this.turns.includes(assistantTurn)) {
+						this.patchTurnThinking(assistantTurn);
 					}
-					// Only update the UI if the user is still viewing this session's turns.
-					if (this.turns.includes(assistantTurn)) this.appendStreamedText(assistantTurn);
 					// Yield to the browser so it can repaint between token chunks.
 					await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
 					continue;
@@ -1117,7 +1414,10 @@ export class ChatView extends ItemView {
 						}
 					}
 					await this.deps.sessionStore.updateTurns(sessionId, this.uiToStoredTurns(turnSnapshot));
-					if (this.turns.includes(assistantTurn)) this.scheduleRender();
+					if (this.turns.includes(assistantTurn)) {
+						this.patchTurnThinking(assistantTurn);
+						this.patchTurnImages(assistantTurn);
+					}
 					continue;
 				} else if (ev.kind === "tool_call_started") {
 					assistantTurn.thinking = false;
@@ -1130,9 +1430,12 @@ export class ChatView extends ItemView {
 					};
 					assistantTurn.toolCallMap[ev.id] = record;
 					assistantTurn.segments.push({ kind: "tool", id: ev.id });
+					this.applyToolCallStarted(assistantTurn, ev.id);
+					if (this.turns.includes(assistantTurn)) this.patchTurnThinking(assistantTurn);
 				} else if (ev.kind === "consent_requested") {
 					const tc = assistantTurn.toolCallMap[ev.id];
 					if (tc) tc.status = "awaiting-consent";
+					if (this.turns.includes(assistantTurn) && tc) this.patchToolCard(tc);
 				} else if (ev.kind === "tool_call_finished") {
 					const tc = assistantTurn.toolCallMap[ev.id];
 					if (tc) {
@@ -1178,12 +1481,16 @@ export class ChatView extends ItemView {
 					assistantTurn.thinking = !(tc?.name === "image_generate" && !ev.result.ok);
 					assistantTurn.thinkingLabel =
 						assistantTurn.thinking && tc ? `Processing ${tc.name}…` : undefined;
+					if (this.turns.includes(assistantTurn)) {
+						if (tc) this.patchToolCard(tc);
+						this.patchTurnThinking(assistantTurn);
+						this.patchTurnImages(assistantTurn);
+					}
 				} else if (ev.kind === "cap_hit") {
 					assistantTurn.capHit = true;
 				} else if (ev.kind === "done") {
 					if (ev.finishReason !== undefined) assistantTurn.finishReason = ev.finishReason;
 				}
-				if (this.turns.includes(assistantTurn)) this.scheduleRender();
 			}
 		} catch (err) {
 			this.applyErrorToTurn(assistantTurn, err);
@@ -1194,16 +1501,35 @@ export class ChatView extends ItemView {
 			}
 			if (ctrl.signal.aborted) {
 				assistantTurn.interrupted = true;
-				this.deps.consent.cancelPendingConsent();
+				this.deps.consent.cancelPendingConsent(sessionId);
 			}
+			this.stoppingSessions.delete(sessionId);
 			this.inFlights.delete(sessionId);
 			this.liveTurns.delete(sessionId);
-			this.refreshBusyState();
-			// Only re-render if the user is still viewing this session; otherwise leave the
-			// active session's transcript undisturbed.
-			if (this.turns.includes(assistantTurn)) this.renderTranscript();
-			// Always persist — uses turnSnapshot so session switches don't corrupt the wrong session.
-			await this.deps.sessionStore.updateTurns(sessionId, this.uiToStoredTurns(turnSnapshot));
+			assistantTurn.thinking = false;
+			assistantTurn.thinkingLabel = undefined;
+			try {
+				// Finalize only the active turn in place; the rest of the transcript stays untouched.
+				if (this.turns.includes(assistantTurn) && this.turnDomEls.has(assistantTurn)) {
+					await this.finalizeAssistantTurnDom(assistantTurn, this.turns.indexOf(assistantTurn));
+				} else {
+					const bubbles = this.ensureStreamBubbles(assistantTurn);
+					let last = bubbles[bubbles.length - 1];
+					while (
+						last &&
+						last.kind === "pending" &&
+						last.text.trim().length === 0 &&
+						(last.thinking ?? "").length === 0
+					) {
+						bubbles.pop();
+						last = bubbles[bubbles.length - 1];
+					}
+				}
+				// Always persist — uses turnSnapshot so session switches don't corrupt the wrong session.
+				await this.deps.sessionStore.updateTurns(sessionId, this.uiToStoredTurns(turnSnapshot));
+			} finally {
+				this.refreshBusyState();
+			}
 		}
 	}
 
@@ -1232,7 +1558,8 @@ export class ChatView extends ItemView {
 		const isFirstMessage = session.turns.length === 0 && session.title === "New chat";
 		this.activePackError = null;
 
-		this.turns.push({ role: "user", content: text, segments: [], toolCallMap: {}, thinking: false });
+		const userTurn: UiTurn = { role: "user", content: text, segments: [], toolCallMap: {}, thinking: false };
+		this.turns.push(userTurn);
 		const assistantTurn: UiTurn = {
 			role: "assistant",
 			content: "",
@@ -1255,10 +1582,14 @@ export class ChatView extends ItemView {
 		this.inputEl.value = "";
 
 		const ctrl = new AbortController();
+		this.editingTurnIndex = null;
+		this.editingText = "";
+		this.stoppingSessions.delete(sessionId);
 		this.inFlights.set(sessionId, ctrl);
 		this.liveTurns.set(sessionId, turnSnapshot);
 		this.refreshBusyState();
-		this.renderTranscript();
+		this.appendTurnDom(userTurn);
+		this.appendTurnDom(assistantTurn);
 
 		if (isFirstMessage) {
 			await this.deps.sessionStore.rename(sessionId, text.slice(0, 60));
@@ -1274,7 +1605,7 @@ export class ChatView extends ItemView {
 			const result = await this.deps.runPack(pack, text, ctrl.signal, async (event) => {
 				if (!assistantTurn.packTurn) return;
 				this.applyPackEvent(assistantTurn.packTurn, event);
-				if (this.turns.includes(assistantTurn)) this.scheduleRender();
+				if (this.turns.includes(assistantTurn)) this.refreshPackTurnDom(assistantTurn);
 			});
 			if (assistantTurn.packTurn) {
 				assistantTurn.packTurn.verifiedSummary = result.verifiedSummary;
@@ -1339,12 +1670,13 @@ export class ChatView extends ItemView {
 			}
 			if (ctrl.signal.aborted) {
 				assistantTurn.interrupted = true;
+				this.deps.consent.cancelPendingConsent(sessionId);
 			}
 			this.stoppingSessions.delete(sessionId);
 			this.inFlights.delete(sessionId);
 			this.liveTurns.delete(sessionId);
 			this.refreshBusyState();
-			if (this.turns.includes(assistantTurn)) this.renderTranscript();
+			if (this.turns.includes(assistantTurn)) this.refreshPackTurnDom(assistantTurn);
 			await this.deps.sessionStore.updateTurns(sessionId, this.uiToStoredTurns(turnSnapshot));
 		}
 	}
@@ -1356,10 +1688,26 @@ export class ChatView extends ItemView {
 		if (this.stoppingSessions.has(activeId)) return;
 		this.stoppingSessions.add(activeId);
 		this.refreshBusyState();
-		this.renderTranscript();
+		this.refreshStoppingState();
 		ctrl.abort();
-		this.deps.consent.cancelPendingConsent();
+		this.deps.consent.cancelPendingConsent(activeId);
 		new Notice("Stopping...");
+	}
+
+	/** Update the live stopping state without a full transcript rebuild. */
+	private refreshStoppingState(): void {
+		const activeId = this.deps.sessionStore.getActive().id;
+		const activeTurns = this.turns;
+		for (const turn of activeTurns) {
+			if (turn.role !== "assistant") continue;
+			if (turn.packTurn) {
+				this.refreshPackTurnDom(turn);
+				continue;
+			}
+			if (this.inFlights.has(activeId) && turn.thinking && turn.thinkingLabel) {
+				this.patchTurnThinking(turn);
+			}
+		}
 	}
 
 	private applyErrorToTurn(turn: UiTurn, err: unknown): void {
@@ -1427,24 +1775,43 @@ export class ChatView extends ItemView {
 
 	// ─── Transcript ───────────────────────────────────────────────────────────
 
-	private renderTranscript(): void {
+	private renderTranscript(resetScroll = false): void {
 		const activeId = this.deps.sessionStore.getActive().id;
 		const busy = this.inFlights.has(activeId);
+		const prevScrollTop = resetScroll ? 0 : this.transcriptEl.scrollTop;
+		const wasPinned =
+			resetScroll ||
+			this.transcriptEl.scrollHeight - prevScrollTop - this.transcriptEl.clientHeight <=
+				STICKY_SCROLL_THRESHOLD_PX;
 
+		this.destroyLiveRegions();
 		this.transcriptEl.empty();
-		this.textBodyEls.clear();
+		this.autoScrollEnabled = wasPinned;
+		this.turnDomEls.clear();
+		this.bubbleEls.clear();
+		this.bubbleBodyEls.clear();
+		this.bubbleThinkingEls.clear();
+		this.bubbleThoughtToggleEls.clear();
+		this.bubbleThoughtContentEls.clear();
+		this.toolCardEls.clear();
 		for (let i = 0; i < this.turns.length; i++) {
 			const turn = this.turns[i];
+			if (turn.role === "assistant") {
+				this.renderAssistantTurnInto(this.transcriptEl, turn, i, busy);
+				continue;
+			}
 			const row = this.transcriptEl.createDiv({ cls: `open-agent-turn open-agent-turn-${turn.role}` });
 
 			if (turn.role === "user") {
 				// Header row: "You" label + pencil edit button on right
 				const headerRow = row.createDiv({ cls: "open-agent-turn-header-row" });
 				headerRow.createEl("div", { cls: "open-agent-turn-role", text: "You" });
-				if (!busy && i !== this.editingTurnIndex) {
+				if (i !== this.editingTurnIndex) {
 					const pencilBtn = headerRow.createEl("button", { text: "✏", cls: "open-agent-turn-edit-btn" });
 					pencilBtn.setAttribute("aria-label", "Edit message");
+					pencilBtn.disabled = busy;
 					pencilBtn.addEventListener("click", () => {
+						if (this.activeBusy()) return;
 						this.editingTurnIndex = i;
 						this.editingText = turn.content;
 						this.renderTranscript();
@@ -1487,153 +1854,824 @@ export class ChatView extends ItemView {
 					}
 					this.renderTurnImages(row, turn.images);
 				}
-			} else {
-				// Find preceding user turn index (needed for retry button)
-				let userTurnIdx = -1;
-				for (let j = i - 1; j >= 0; j--) {
-					if (this.turns[j].role === "user") { userTurnIdx = j; break; }
-				}
-
-				// Header row: "Assistant" label + retry icon on right (when errored)
-				const aHeaderRow = row.createDiv({ cls: "open-agent-turn-header-row" });
-				aHeaderRow.createEl("div", { cls: "open-agent-turn-role", text: "Assistant" });
-				if (!busy && turn.error && userTurnIdx >= 0) {
-					const retryBtn = aHeaderRow.createEl("button", { text: "↺", cls: "open-agent-turn-edit-btn" });
-					retryBtn.setAttribute("aria-label", "Retry");
-					retryBtn.addEventListener("click", () => {
-						const retryTurn = this.turns[userTurnIdx];
-						const retryText = retryTurn.content;
-						const retryImages = [...(retryTurn.images ?? [])];
-						this.turns = this.turns.slice(0, userTurnIdx);
-						this.inputEl.value = retryText;
-						this.pendingImages = retryImages;
-						this.renderPendingImages();
-						void this.handleSend();
-					});
-				}
-
-				if (turn.packTurn) {
-					this.renderPackTurn(row, turn.packTurn);
-				} else if (turn.thinking) {
-					const thinkingWrap = row.createDiv({ cls: "open-agent-turn-thinking-wrap" });
-					thinkingWrap.createEl("span", {
-						cls: "open-agent-turn-thinking-label",
-						text: turn.thinkingLabel ?? "Thinking…",
-					});
-					const dotsEl = thinkingWrap.createDiv({ cls: "open-agent-turn-thinking-dots" });
-					dotsEl.createEl("span", { cls: "open-agent-turn-thinking-dot" });
-					dotsEl.createEl("span", { cls: "open-agent-turn-thinking-dot" });
-					dotsEl.createEl("span", { cls: "open-agent-turn-thinking-dot" });
-				}
-				if (turn.thinkingContent) {
-					const thoughtsWrap = row.createDiv({ cls: "open-agent-turn-thoughts-wrap" });
-					const thoughtsToggle = thoughtsWrap.createEl("button", {
-						cls: "open-agent-turn-thoughts-toggle",
-						attr: { "aria-label": this.thinkingHidden ? "Show thoughts" : "Hide thoughts" },
-					});
-					thoughtsToggle.createEl("span", {
-						cls: "open-agent-turn-thinking-chevron",
-						text: this.thinkingHidden ? "▸" : "▾",
-					});
-					thoughtsToggle.createEl("span", { text: "Thoughts" });
-					thoughtsToggle.addEventListener("click", () => {
-						this.thinkingHidden = !this.thinkingHidden;
-						this.renderTranscript();
-					});
-					if (!this.thinkingHidden) {
-						thoughtsWrap.createEl("div", {
-							cls: "open-agent-turn-thoughts-content",
-							text: turn.thinkingContent,
-						});
-					}
-				}
-				if (!turn.packTurn) {
-					for (const seg of turn.segments) {
-						if (seg.kind === "text") {
-							if (seg.text.length > 0) {
-								const body = row.createEl("div", { cls: "open-agent-turn-body" });
-								if (busy) {
-									// Plain text during streaming to avoid flicker from async MarkdownRenderer
-									body.setText(seg.text);
-									this.textBodyEls.set(seg, body);
-								} else {
-									void MarkdownRenderer.render(this.app, seg.text, body, "", this);
-								}
-							}
-						} else {
-							const record = turn.toolCallMap[seg.id];
-							if (record) this.renderToolCard(row, record);
-						}
-					}
-					this.renderGeneratedImages(row, turn.generatedImages);
-				}
-			}
-
-			if (turn.degraded) {
-				row.createEl("div", {
-					cls: "open-agent-turn-meta",
-					text: "Response format unsupported — this reply used the plain-text fallback.",
-				});
-			}
-			if (turn.capHit) {
-				row.createEl("div", { cls: "open-agent-turn-meta", text: "(stopped: hit max-steps cap)" });
-			}
-			const hasText = turn.segments.some((segment) => segment.kind === "text" && segment.text.length > 0);
-			if (!hasText && turn.finishReason === "length" && (turn.thinkingContent ?? "").length > 0) {
-				row.createEl("div", {
-					cls: "open-agent-turn-meta",
-					text: "The model used its whole output budget on reasoning, so it returned no answer.",
-				});
-			}
-			if (turn.interrupted) {
-				row.createEl("div", { cls: "open-agent-turn-meta", text: "(interrupted)" });
-			}
-			if (turn.error) {
-				const errEl = row.createEl("div", { cls: "open-agent-turn-error" });
-				errEl.setText(turn.error);
-				if (turn.authError) {
-					errEl.appendText(" ");
-					const link = errEl.createEl("a", { text: "Open settings", href: "#" });
-					link.addEventListener("click", (e) => { e.preventDefault(); this.deps.openSettings(); });
-				}
 			}
 		}
-		this.scrollTranscriptToEnd();
+		if (wasPinned) {
+			this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
+		} else {
+			const maxScrollTop = Math.max(0, this.transcriptEl.scrollHeight - this.transcriptEl.clientHeight);
+			this.transcriptEl.scrollTop = Math.min(prevScrollTop, maxScrollTop);
+		}
 	}
 
-	/** Scroll to the newest content only when the reader is parked near the bottom. */
-	private scrollTranscriptToEnd(): void {
+	/** Track whether the reader stays parked near the bottom of the transcript. */
+	private handleTranscriptScroll(): void {
 		const fromBottom = this.transcriptEl.scrollHeight - this.transcriptEl.scrollTop - this.transcriptEl.clientHeight;
-		if (fromBottom <= 32) this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
+		this.autoScrollEnabled = fromBottom <= STICKY_SCROLL_THRESHOLD_PX;
+	}
+
+	/** Follow new content only while the reader has not scrolled away. */
+	private scrollTranscriptToEndIfPinned(): void {
+		if (!this.autoScrollEnabled) return;
+		this.transcriptEl.scrollTop = this.transcriptEl.scrollHeight;
 	}
 
 	/**
-	 * Paint the newest streamed text in place. The first delta of a streaming turn rebuilds the
-	 * transcript once, which caches the body element. Later deltas only set the text of that element.
+	 * Paint the newest streamed text in place. The first delta of a streaming turn registers a
+	 * live markdown region; later deltas only update that region.
 	 */
-	private appendStreamedText(turn: UiTurn): void {
+	appendStreamedText(turn: UiTurn): void {
 		const lastSeg = turn.segments[turn.segments.length - 1];
-		if (lastSeg?.kind !== "text") {
+		if (lastSeg?.kind !== "text") return;
+		const bubbles = this.bubblesForTurn(turn);
+		const lastBubble = bubbles[bubbles.length - 1];
+		if (!lastBubble || lastBubble.kind !== "text") {
+			if (!this.turnDomEls.has(turn)) this.scheduleRender();
+			return;
+		}
+		lastBubble.text = lastSeg.text;
+		if (!this.turnDomEls.has(turn)) {
 			this.scheduleRender();
 			return;
 		}
-		const body = this.textBodyEls.get(lastSeg);
-		if (body) {
-			body.setText(lastSeg.text);
-			this.scrollTranscriptToEnd();
+		this.patchBubbleText(turn, lastBubble);
+	}
+
+	// ─── Assistant bubbles ────────────────────────────────────────────────────
+
+	private nextBubbleId(): string {
+		return `b-${++this.bubbleSeq}`;
+	}
+
+	private makeBubble(kind: AssistantBubbleKind): AssistantBubble {
+		return { id: this.nextBubbleId(), kind, text: "", toolIds: [] };
+	}
+
+	/** Return the ordered bubbles of a turn; legacy segment turns get stable derived bubbles. */
+	private bubblesForTurn(turn: UiTurn): AssistantBubble[] {
+		if (turn.bubbles) return turn.bubbles;
+		const derived: AssistantBubble[] = [];
+		let current: AssistantBubble | null = null;
+		for (const seg of turn.segments) {
+			if (seg.kind === "text") {
+				if (current && current.kind === "text") {
+					current.text += seg.text;
+					continue;
+				}
+				let id = this.segmentBubbleIds.get(seg);
+				if (!id) {
+					id = this.nextBubbleId();
+					this.segmentBubbleIds.set(seg, id);
+				}
+				current = { id, kind: "text", text: seg.text, toolIds: [] };
+				derived.push(current);
+			} else {
+				if (current && current.kind === "tools") {
+					current.toolIds.push(seg.id);
+					continue;
+				}
+				current = { id: `b-tool-${seg.id}`, kind: "tools", text: "", toolIds: [seg.id] };
+				derived.push(current);
+			}
+		}
+		if (derived.length > 0 && turn.thinkingContent) derived[0].thinking = turn.thinkingContent;
+		if (derived.length === 0) {
+			let id = this.ephemeralTurnBubbleIds.get(turn);
+			if (!id) {
+				id = this.nextBubbleId();
+				this.ephemeralTurnBubbleIds.set(turn, id);
+			}
+			derived.push({
+				id,
+				kind: turn.thinking ? "pending" : "text",
+				text: "",
+				toolIds: [],
+				thinking: turn.thinkingContent,
+			});
+		}
+		return derived;
+	}
+
+	private ensureStreamBubbles(turn: UiTurn): AssistantBubble[] {
+		if (!turn.bubbles) turn.bubbles = this.bubblesForTurn(turn);
+		return turn.bubbles;
+	}
+
+	private ensurePendingBubble(turn: UiTurn): AssistantBubble {
+		const bubbles = this.ensureStreamBubbles(turn);
+		const last = bubbles[bubbles.length - 1];
+		if (last?.kind === "pending") return last;
+		const bubble = this.makeBubble("pending");
+		bubbles.push(bubble);
+		this.appendBubbleDom(turn, bubble);
+		return bubble;
+	}
+
+	private createDetachedContainer(): HTMLElement {
+		const doc = this.transcriptEl?.ownerDocument as Document | undefined;
+		if (doc && typeof doc.createElement === "function") return doc.createElement("div");
+		return document.createElement("div");
+	}
+
+	private activeBusy(): boolean {
+		return this.inFlights.has(this.deps.sessionStore.getActive().id);
+	}
+
+	private renderAssistantTurnInto(parent: HTMLElement, turn: UiTurn, index: number, busy: boolean): void {
+		if (turn.packTurn) {
+			const row = parent.createDiv({ cls: "open-agent-turn open-agent-turn-assistant" });
+			const header = row.createDiv({ cls: "open-agent-turn-header-row" });
+			header.createEl("div", { cls: "open-agent-turn-role", text: "Assistant" });
+			this.appendRetryButtonIfNeeded(header, turn, index, busy);
+			this.renderPackTurn(row, turn.packTurn);
+			this.fillTurnNotices(row, turn);
+			const dom: AssistantTurnDom = {
+				row,
+				bubbles: new Map(),
+				imagesEl: null,
+				noticeEl: null,
+				packRow: row,
+			};
+			this.turnDomEls.set(turn, dom);
 			return;
 		}
-		// No body element yet: rebuild once so the cache holds the element for later deltas.
-		this.renderTranscript();
-		if (!this.textBodyEls.has(lastSeg)) this.scheduleRender();
+		const dom: AssistantTurnDom = { row: parent, bubbles: new Map(), imagesEl: null, noticeEl: null };
+		this.turnDomEls.set(turn, dom);
+		const bubbles = this.bubblesForTurn(turn);
+		const isActiveTurn = busy && index === this.turns.length - 1;
+		for (let bi = 0; bi < bubbles.length; bi++) {
+			const isActiveBubble = isActiveTurn && bi === bubbles.length - 1;
+			this.renderBubbleElement(parent, turn, index, bubbles[bi], bi === 0, busy, dom, {
+				streaming: isActiveBubble,
+				active: isActiveBubble,
+			});
+		}
+		this.syncTurnNotices(turn, dom, index);
+		if (turn.generatedImages?.length) {
+			dom.imagesEl = parent.createDiv({ cls: "open-agent-generated-images-host" });
+			this.renderGeneratedImages(dom.imagesEl, turn.generatedImages);
+		}
+	}
+
+	private appendRetryButtonIfNeeded(
+		header: HTMLElement,
+		turn: UiTurn,
+		index: number,
+		busy: boolean,
+	): void {
+		if (!turn.error) return;
+		let userTurnIdx = -1;
+		for (let j = index - 1; j >= 0; j--) {
+			if (this.turns[j]?.role === "user") {
+				userTurnIdx = j;
+				break;
+			}
+		}
+		if (userTurnIdx < 0) return;
+		const retryBtn = header.createEl("button", { text: "↺", cls: "open-agent-turn-edit-btn" });
+		retryBtn.setAttribute("aria-label", "Retry");
+		retryBtn.disabled = busy;
+		retryBtn.addEventListener("click", () => {
+			if (this.activeBusy()) return;
+			const retryTurn = this.turns[userTurnIdx];
+			const retryText = retryTurn.content;
+			const retryImages = [...(retryTurn.images ?? [])];
+			this.turns = this.turns.slice(0, userTurnIdx);
+			this.editingTurnIndex = null;
+			this.editingText = "";
+			this.renderTranscript(true);
+			this.inputEl.value = retryText;
+			this.pendingImages = retryImages;
+			this.renderPendingImages();
+			void this.handleSend();
+		});
+	}
+
+	private renderBubbleElement(
+		parent: HTMLElement,
+		turn: UiTurn,
+		turnIndex: number,
+		bubble: AssistantBubble,
+		isFirst: boolean,
+		busy: boolean,
+		dom: AssistantTurnDom,
+		opts: { streaming: boolean; active?: boolean },
+	): HTMLElement {
+		const el = parent.createDiv({
+			cls: `open-agent-turn open-agent-turn-assistant open-agent-bubble open-agent-bubble-${bubble.kind}`,
+		});
+		el.setAttribute("data-bubble-id", bubble.id);
+		dom.bubbles.set(bubble.id, el);
+		this.bubbleEls.set(bubble.id, el);
+		if (isFirst) {
+			const header = el.createDiv({ cls: "open-agent-turn-header-row" });
+			header.createEl("div", { cls: "open-agent-turn-role", text: "Assistant" });
+			this.appendRetryButtonIfNeeded(header, turn, turnIndex, busy);
+			dom.headerRow = header;
+		}
+		const thinkingEl = el.createDiv({ cls: "open-agent-bubble-thinking" });
+		this.bubbleThinkingEls.set(bubble.id, thinkingEl);
+		this.fillBubbleThinking(thinkingEl, bubble);
+		if (bubble.kind === "pending" && turn.thinking && opts.active !== false) {
+			this.attachThinkingIndicator(el, turn, dom);
+		}
+		if (bubble.kind === "text" && bubble.text.length > 0) {
+			const body = el.createDiv({ cls: "open-agent-turn-body" });
+			this.bubbleBodyEls.set(bubble.id, body);
+			if (opts.streaming) {
+				this.registerLiveRegion(bubble.id, body, bubble.text, true);
+				this.queueLiveRender(bubble.id, bubble.text);
+			} else {
+				void MarkdownRenderer.render(this.app, bubble.text, body, "", this);
+			}
+		}
+		if (bubble.kind === "tools") {
+			for (const toolId of bubble.toolIds) {
+				const record = turn.toolCallMap[toolId];
+				if (record) this.renderToolCard(el, record);
+			}
+		}
+		return el;
+	}
+
+	private appendBubbleDom(turn: UiTurn, bubble: AssistantBubble): HTMLElement | null {
+		const dom = this.turnDomEls.get(turn);
+		if (!dom || dom.packRow) return null;
+		const index = this.turns.indexOf(turn);
+		const bubbles = this.bubblesForTurn(turn);
+		const bubbleIndex = bubbles.indexOf(bubble);
+		const el = this.renderBubbleElement(
+			dom.row,
+			turn,
+			index,
+			bubble,
+			bubbleIndex === 0,
+			this.activeBusy(),
+			dom,
+			{ streaming: true, active: true },
+		);
+		this.scrollTranscriptToEndIfPinned();
+		return el;
+	}
+
+	private rebuildBubbleDom(turn: UiTurn, bubble: AssistantBubble): void {
+		const dom = this.turnDomEls.get(turn);
+		if (!dom || dom.packRow) return;
+		const old = dom.bubbles.get(bubble.id) ?? this.bubbleEls.get(bubble.id) ?? null;
+		const index = this.turns.indexOf(turn);
+		const bubbles = this.bubblesForTurn(turn);
+		const bubbleIndex = bubbles.indexOf(bubble);
+		const temp = this.createDetachedContainer();
+		const fresh = this.renderBubbleElement(
+			temp,
+			turn,
+			index,
+			bubble,
+			bubbleIndex === 0,
+			this.activeBusy(),
+			dom,
+			{ streaming: true },
+		);
+		if (old && old.isConnected !== false) {
+			const replaceWith = (old as unknown as { replaceWith?: (node: HTMLElement) => void }).replaceWith;
+			if (typeof replaceWith === "function") replaceWith.call(old, fresh);
+			else dom.row.appendChild(fresh);
+		} else {
+			dom.row.appendChild(fresh);
+		}
+		this.scrollTranscriptToEndIfPinned();
+	}
+
+	private fillBubbleThinking(container: HTMLElement, bubble: AssistantBubble): void {
+		container.empty();
+		this.bubbleThoughtToggleEls.delete(bubble.id);
+		this.bubbleThoughtContentEls.delete(bubble.id);
+		const thinking = bubble.thinking ?? "";
+		if (!thinking) return;
+		const expanded = this.thinkingExpanded.get(bubble.id) === true;
+		const wrap = container.createDiv({ cls: "open-agent-turn-thoughts-wrap" });
+		const toggle = wrap.createEl("button", {
+			cls: "open-agent-turn-thoughts-toggle",
+			attr: { "aria-label": expanded ? "Hide thoughts" : "Show thoughts" },
+		});
+		const chevron = toggle.createEl("span", {
+			cls: "open-agent-turn-thinking-chevron",
+			text: expanded ? "▾" : "▸",
+		});
+		toggle.createEl("span", { text: "Thoughts" });
+		let contentEl: HTMLElement | null = null;
+		const renderContent = (open: boolean): void => {
+			if (open && !contentEl) {
+				contentEl = wrap.createEl("div", {
+					cls: "open-agent-turn-thoughts-content",
+					text: bubble.thinking ?? "",
+				});
+			} else if (!open && contentEl) {
+				contentEl.remove();
+				contentEl = null;
+			}
+		};
+		if (expanded) renderContent(true);
+		toggle.addEventListener("click", () => {
+			const next = this.thinkingExpanded.get(bubble.id) !== true;
+			this.thinkingExpanded.set(bubble.id, next);
+			chevron.setText(next ? "▾" : "▸");
+			toggle.setAttribute("aria-label", next ? "Hide thoughts" : "Show thoughts");
+			renderContent(next);
+			if (contentEl) this.bubbleThoughtContentEls.set(bubble.id, contentEl);
+			else this.bubbleThoughtContentEls.delete(bubble.id);
+		});
+		this.bubbleThoughtToggleEls.set(bubble.id, toggle);
+		if (expanded && contentEl) this.bubbleThoughtContentEls.set(bubble.id, contentEl);
+	}
+
+	private patchBubbleThinking(bubble: AssistantBubble): void {
+		const container = this.bubbleThinkingEls.get(bubble.id);
+		if (!container || container.isConnected === false) return;
+		const thinking = bubble.thinking ?? "";
+		const toggle = this.bubbleThoughtToggleEls.get(bubble.id);
+		const expanded = this.thinkingExpanded.get(bubble.id) === true;
+		if (toggle && toggle.isConnected !== false && thinking.length > 0) {
+			if (expanded) {
+				const content = this.bubbleThoughtContentEls.get(bubble.id);
+				if (content && content.isConnected !== false) {
+					content.setText(thinking);
+					return;
+				}
+			} else {
+				return;
+			}
+		}
+		this.fillBubbleThinking(container, bubble);
+	}
+
+	private patchBubbleText(turn: UiTurn, bubble: AssistantBubble): void {
+		const dom = this.turnDomEls.get(turn);
+		if (!dom || dom.packRow) return;
+		const bubbleEl = dom.bubbles.get(bubble.id) ?? this.bubbleEls.get(bubble.id);
+		if (!bubbleEl || bubbleEl.isConnected === false) return;
+		let body = this.bubbleBodyEls.get(bubble.id);
+		if (!body || body.isConnected === false) {
+			if (bubble.text.length === 0) return;
+			body = bubbleEl.createDiv({ cls: "open-agent-turn-body" });
+			this.bubbleBodyEls.set(bubble.id, body);
+			this.registerLiveRegion(bubble.id, body, bubble.text, true);
+			this.queueLiveRender(bubble.id, bubble.text);
+			this.scrollTranscriptToEndIfPinned();
+			return;
+		}
+		this.queueLiveRender(bubble.id, bubble.text);
+		this.scrollTranscriptToEndIfPinned();
+	}
+
+	private attachThinkingIndicator(host: HTMLElement, turn: UiTurn, dom: AssistantTurnDom): void {
+		if (dom.thinkingWrap) dom.thinkingWrap.remove();
+		const wrap = host.createDiv({ cls: "open-agent-turn-thinking-wrap" });
+		wrap.createEl("span", {
+			cls: "open-agent-turn-thinking-label",
+			text: turn.thinkingLabel ?? "Thinking…",
+		});
+		const dotsEl = wrap.createDiv({ cls: "open-agent-turn-thinking-dots" });
+		dotsEl.createEl("span", { cls: "open-agent-turn-thinking-dot" });
+		dotsEl.createEl("span", { cls: "open-agent-turn-thinking-dot" });
+		dotsEl.createEl("span", { cls: "open-agent-turn-thinking-dot" });
+		dom.thinkingWrap = wrap;
+	}
+
+	private patchTurnThinking(turn: UiTurn): void {
+		const dom = this.turnDomEls.get(turn);
+		if (!dom || dom.packRow) return;
+		if (dom.thinkingWrap) {
+			dom.thinkingWrap.remove();
+			dom.thinkingWrap = null;
+		}
+		if (!turn.thinking) return;
+		const bubbles = this.bubblesForTurn(turn);
+		const last = bubbles[bubbles.length - 1];
+		const host = last ? dom.bubbles.get(last.id) ?? this.bubbleEls.get(last.id) : null;
+		if (!host) return;
+		this.attachThinkingIndicator(host, turn, dom);
+	}
+
+	private patchTurnImages(turn: UiTurn): void {
+		const dom = this.turnDomEls.get(turn);
+		if (!dom || dom.packRow) return;
+		const images = turn.generatedImages ?? [];
+		if (images.length === 0) return;
+		if (!dom.imagesEl || dom.imagesEl.isConnected === false) {
+			dom.imagesEl = dom.row.createDiv({ cls: "open-agent-generated-images-host" });
+		}
+		dom.imagesEl.empty();
+		this.renderGeneratedImages(dom.imagesEl, images);
+		this.scrollTranscriptToEndIfPinned();
+	}
+
+	private fillTurnNotices(container: HTMLElement, turn: UiTurn): void {
+		if (turn.degraded) {
+			container.createEl("div", {
+				cls: "open-agent-turn-meta",
+				text: "Response format unsupported — this reply used the plain-text fallback.",
+			});
+		}
+		if (turn.capHit) {
+			container.createEl("div", { cls: "open-agent-turn-meta", text: "(stopped: hit max-steps cap)" });
+		}
+		const hasText = turn.segments.some((segment) => segment.kind === "text" && segment.text.length > 0);
+		if (!hasText && turn.finishReason === "length" && (turn.thinkingContent ?? "").length > 0) {
+			container.createEl("div", {
+				cls: "open-agent-turn-meta",
+				text: "The model used its whole output budget on reasoning, so it returned no answer.",
+			});
+		}
+		if (turn.interrupted) {
+			container.createEl("div", { cls: "open-agent-turn-meta", text: "(interrupted)" });
+		}
+		if (turn.error) {
+			const errEl = container.createEl("div", { cls: "open-agent-turn-error" });
+			errEl.setText(turn.error);
+			if (turn.authError) {
+				errEl.appendText(" ");
+				const link = errEl.createEl("a", { text: "Open settings", href: "#" });
+				link.addEventListener("click", (e) => { e.preventDefault(); this.deps.openSettings(); });
+			}
+		}
+	}
+
+	private createNoticeBubbleDom(dom: AssistantTurnDom, turn: UiTurn, index: number): HTMLElement {
+		const bubble = dom.row.createDiv({
+			cls: "open-agent-turn open-agent-turn-assistant open-agent-bubble open-agent-bubble-notice",
+		});
+		const header = bubble.createDiv({ cls: "open-agent-turn-header-row" });
+		header.createEl("div", { cls: "open-agent-turn-role", text: "Assistant" });
+		this.appendRetryButtonIfNeeded(header, turn, index, this.activeBusy());
+		if (!dom.headerRow) dom.headerRow = header;
+		return bubble;
+	}
+
+	private syncTurnNotices(turn: UiTurn, dom: AssistantTurnDom, index: number): void {
+		const bubbles = this.bubblesForTurn(turn);
+		const last = bubbles[bubbles.length - 1];
+		let host: HTMLElement | null = last ? dom.bubbles.get(last.id) ?? this.bubbleEls.get(last.id) ?? null : null;
+		if (!host) host = this.createNoticeBubbleDom(dom, turn, index);
+		if (dom.noticeEl && dom.noticeEl.parentElement === host) {
+			dom.noticeEl.empty();
+		} else {
+			dom.noticeEl = host.createDiv({ cls: "open-agent-turn-notices" });
+		}
+		this.fillTurnNotices(dom.noticeEl, turn);
+		this.scrollTranscriptToEndIfPinned();
+	}
+
+	private patchAssistantHeader(turn: UiTurn, index: number): void {
+		const dom = this.turnDomEls.get(turn);
+		if (!dom || dom.packRow) return;
+		const busy = this.activeBusy();
+		let header = dom.headerRow;
+		if (!header || header.isConnected === false) {
+			const bubbles = this.bubblesForTurn(turn);
+			const first = bubbles[0] ? dom.bubbles.get(bubbles[0].id) ?? null : null;
+			if (!first) return;
+			header = first.createDiv({ cls: "open-agent-turn-header-row" });
+			dom.headerRow = header;
+		}
+		header.empty();
+		header.createEl("div", { cls: "open-agent-turn-role", text: "Assistant" });
+		this.appendRetryButtonIfNeeded(header, turn, index, busy);
+	}
+
+	private finalizeBubbles(turn: UiTurn, dom: AssistantTurnDom): AssistantBubble[] {
+		const bubbles = this.ensureStreamBubbles(turn);
+		let last = bubbles[bubbles.length - 1];
+		while (
+			last &&
+			last.kind === "pending" &&
+			last.text.trim().length === 0 &&
+			(last.thinking ?? "").length === 0
+		) {
+			bubbles.pop();
+			const el = dom.bubbles.get(last.id);
+			el?.remove();
+			dom.bubbles.delete(last.id);
+			this.bubbleEls.delete(last.id);
+			this.bubbleBodyEls.delete(last.id);
+			this.bubbleThinkingEls.delete(last.id);
+			this.destroyLiveRegion(last.id);
+			last = bubbles[bubbles.length - 1];
+		}
+		return bubbles;
+	}
+
+	private async finalizeAssistantTurnDom(turn: UiTurn, index: number): Promise<void> {
+		const dom = this.turnDomEls.get(turn);
+		if (!dom || dom.packRow) return;
+		turn.thinking = false;
+		turn.thinkingLabel = undefined;
+		const bubbles = this.finalizeBubbles(turn, dom);
+		for (const bubble of bubbles) {
+			if (bubble.kind === "text") await this.finalizeLiveRegion(bubble.id);
+		}
+		this.patchTurnThinking(turn);
+		this.patchAssistantHeader(turn, index);
+		this.syncTurnNotices(turn, dom, index);
+	}
+
+	private refreshPackTurnDom(turn: UiTurn): void {
+		const dom = this.turnDomEls.get(turn);
+		if (!dom?.packRow || dom.packRow.isConnected === false) return;
+		const index = this.turns.indexOf(turn);
+		if (index === -1) return;
+		const row = dom.packRow;
+		row.empty();
+		const header = row.createDiv({ cls: "open-agent-turn-header-row" });
+		header.createEl("div", { cls: "open-agent-turn-role", text: "Assistant" });
+		this.appendRetryButtonIfNeeded(header, turn, index, this.activeBusy());
+		if (turn.packTurn) this.renderPackTurn(row, turn.packTurn);
+		this.fillTurnNotices(row, turn);
+		this.scrollTranscriptToEndIfPinned();
+	}
+
+	private appendTurnDom(turn: UiTurn): void {
+		if (!this.transcriptEl) return;
+		const index = this.turns.indexOf(turn);
+		if (index === -1) return;
+		const busy = this.activeBusy();
+		if (turn.role === "user") {
+			const row = this.transcriptEl.createDiv({ cls: `open-agent-turn open-agent-turn-${turn.role}` });
+			const headerRow = row.createDiv({ cls: "open-agent-turn-header-row" });
+			headerRow.createEl("div", { cls: "open-agent-turn-role", text: "You" });
+			if (this.editingTurnIndex !== index) {
+				const pencilBtn = headerRow.createEl("button", { text: "✏", cls: "open-agent-turn-edit-btn" });
+				pencilBtn.setAttribute("aria-label", "Edit message");
+				pencilBtn.disabled = busy;
+				pencilBtn.addEventListener("click", () => {
+					if (this.activeBusy()) return;
+					this.editingTurnIndex = index;
+					this.editingText = turn.content;
+					this.renderTranscript();
+				});
+			}
+			if (turn.content.length > 0) {
+				const body = row.createDiv({ cls: "open-agent-turn-body" });
+				body.setText(turn.content);
+			}
+			this.renderTurnImages(row, turn.images);
+		} else {
+			this.renderAssistantTurnInto(this.transcriptEl, turn, index, busy);
+		}
+		this.scrollTranscriptToEndIfPinned();
+	}
+
+	private applyThinkingDelta(turn: UiTurn, text: string): void {
+		turn.thinkingContent = (turn.thinkingContent ?? "") + text;
+		const bubbles = this.ensureStreamBubbles(turn);
+		let last = bubbles[bubbles.length - 1];
+		if (!last || last.kind !== "pending") last = this.ensurePendingBubble(turn);
+		last.thinking = (last.thinking ?? "") + text;
+		this.patchBubbleThinking(last);
+		this.scrollTranscriptToEndIfPinned();
+	}
+
+	private applyTextDelta(turn: UiTurn, text: string): AssistantBubble | null {
+		const bubbles = this.ensureStreamBubbles(turn);
+		const segments = turn.segments;
+		const appendSegment = (value: string): void => {
+			if (value.length === 0) return;
+			const lastSeg = segments[segments.length - 1];
+			if (lastSeg?.kind === "text") lastSeg.text += value;
+			else segments.push({ kind: "text", text: value });
+		};
+		const last = bubbles[bubbles.length - 1];
+		let chunk = text;
+		if (last?.kind === "text") {
+			last.text += chunk;
+			appendSegment(chunk);
+			this.patchBubbleText(turn, last);
+			return last;
+		}
+		if (last?.kind === "pending") {
+			if (chunk.trim().length === 0) {
+				last.text += chunk;
+				return last;
+			}
+			last.kind = "text";
+			last.text += chunk;
+			appendSegment(last.text);
+			this.rebuildBubbleDom(turn, last);
+			this.patchBubbleText(turn, last);
+			return last;
+		}
+		if (chunk.trim().length === 0) {
+			turn.pendingWhitespace = (turn.pendingWhitespace ?? "") + chunk;
+			return null;
+		}
+		const prefix = turn.pendingWhitespace ?? "";
+		turn.pendingWhitespace = undefined;
+		chunk = prefix + chunk;
+		const bubble = this.makeBubble("text");
+		bubble.text = chunk;
+		bubbles.push(bubble);
+		appendSegment(chunk);
+		this.appendBubbleDom(turn, bubble);
+		this.patchBubbleText(turn, bubble);
+		return bubble;
+	}
+
+	private applyToolCallStarted(turn: UiTurn, id: string): void {
+		turn.pendingWhitespace = undefined;
+		const bubbles = this.ensureStreamBubbles(turn);
+		const last = bubbles[bubbles.length - 1];
+		if (last?.kind === "pending") {
+			last.kind = "tools";
+			last.text = "";
+			last.toolIds.push(id);
+			this.rebuildBubbleDom(turn, last);
+			return;
+		}
+		if (last?.kind === "tools") {
+			last.toolIds.push(id);
+			const dom = this.turnDomEls.get(turn);
+			const host = dom?.bubbles.get(last.id);
+			const record = turn.toolCallMap[id];
+			if (host && record) this.renderToolCard(host, record);
+			this.scrollTranscriptToEndIfPinned();
+			return;
+		}
+		const bubble = this.makeBubble("tools");
+		bubble.toolIds.push(id);
+		bubbles.push(bubble);
+		this.appendBubbleDom(turn, bubble);
+	}
+
+	// ─── Live markdown regions ────────────────────────────────────────────────
+
+	private destroyLiveRegion(id: string): void {
+		const region = this.liveRegions.get(id);
+		if (!region) return;
+		region.destroyed = true;
+		if (region.timer !== null) {
+			oaClearTimeout(region.timer);
+			region.timer = null;
+		}
+		region.component?.unload();
+		region.component = null;
+		region.pendingComponent?.unload();
+		region.pendingComponent = null;
+		this.liveRegions.delete(id);
+	}
+
+	private destroyLiveRegions(): void {
+		for (const id of [...this.liveRegions.keys()]) this.destroyLiveRegion(id);
+	}
+
+	private registerLiveRegion(
+		id: string,
+		target: HTMLElement,
+		text: string,
+		streaming: boolean,
+	): LiveRegion {
+		this.destroyLiveRegion(id);
+		const region: LiveRegion = {
+			id,
+			target,
+			text,
+			version: 0,
+			renderedVersion: -1,
+			renderedStreaming: false,
+			streaming,
+			rendering: false,
+			renderPromise: null,
+			timer: null,
+			lastRenderAt: 0,
+			component: null,
+			pendingComponent: null,
+			destroyed: false,
+		};
+		this.liveRegions.set(id, region);
+		return region;
+	}
+
+	private queueLiveRender(id: string, text: string): void {
+		const region = this.liveRegions.get(id);
+		if (!region || region.destroyed) return;
+		if (region.text !== text) {
+			region.text = text;
+			region.version += 1;
+		}
+		this.scheduleLiveFlush(region);
+	}
+
+	private scheduleLiveFlush(region: LiveRegion): void {
+		if (region.destroyed) return;
+		if (region.rendering) {
+			this.ensureLiveTimer(region, LIVE_RENDER_THROTTLE_MS);
+			return;
+		}
+		const elapsed = Date.now() - region.lastRenderAt;
+		if (elapsed >= LIVE_RENDER_THROTTLE_MS) {
+			void this.flushLiveRegion(region, { streaming: region.streaming });
+			return;
+		}
+		this.ensureLiveTimer(region, LIVE_RENDER_THROTTLE_MS - elapsed);
+	}
+
+	private ensureLiveTimer(region: LiveRegion, delay: number): void {
+		if (region.timer !== null || region.destroyed) return;
+		region.timer = oaSetTimeout(() => {
+			region.timer = null;
+			if (region.destroyed) return;
+			if (region.rendering) {
+				this.ensureLiveTimer(region, LIVE_RENDER_THROTTLE_MS);
+				return;
+			}
+			void this.flushLiveRegion(region, { streaming: region.streaming });
+		}, Math.max(0, delay));
+	}
+
+	private async flushLiveRegion(
+		region: LiveRegion,
+		opts: { streaming: boolean; force?: boolean },
+	): Promise<void> {
+		if (region.destroyed) return;
+		if (region.renderPromise) {
+			await region.renderPromise;
+			if (region.destroyed) return;
+		}
+		if (!opts.force && region.version === region.renderedVersion && region.renderedStreaming === opts.streaming) return;
+		if (region.rendering && region.renderPromise) {
+			await region.renderPromise;
+			if (region.destroyed) return;
+		}
+		const version = region.version;
+		const streaming = opts.streaming;
+		const text = region.text;
+		const target = region.target;
+		const component = new Component();
+		component.load();
+		const doc = target.ownerDocument as Document | undefined;
+		const buffer = doc && typeof doc.createElement === "function" ? doc.createElement("div") : target.createEl("div");
+		const markdown = streaming ? oaCloseStreamingFences(text) : text;
+		region.streaming = streaming;
+		region.rendering = true;
+		region.pendingComponent = component;
+		region.lastRenderAt = Date.now();
+		const renderPromise = (async (): Promise<void> => {
+			let failed = false;
+			try {
+				await MarkdownRenderer.render(this.app, markdown, buffer, "", component);
+			} catch {
+				failed = true;
+			}
+			region.rendering = false;
+			region.renderPromise = null;
+			if (region.pendingComponent === component) region.pendingComponent = null;
+			if (failed) {
+				component.unload();
+				return;
+			}
+			const stale = region.version !== version;
+			if (region.destroyed || stale || target.isConnected === false) {
+				component.unload();
+				if (!region.destroyed && stale) this.scheduleLiveFlush(region);
+				return;
+			}
+			oaReplaceChildren(target, buffer);
+			region.component?.unload();
+			region.component = component;
+			region.renderedVersion = version;
+			region.renderedStreaming = streaming;
+			this.scrollTranscriptToEndIfPinned();
+			if (region.version !== version) this.scheduleLiveFlush(region);
+		})();
+		region.renderPromise = renderPromise;
+		await renderPromise;
+	}
+
+	private async finalizeLiveRegion(id: string): Promise<void> {
+		const region = this.liveRegions.get(id);
+		if (!region || region.destroyed) return;
+		if (region.timer !== null) {
+			oaClearTimeout(region.timer);
+			region.timer = null;
+		}
+		if (region.renderPromise) await region.renderPromise;
+		if (region.timer !== null) {
+			oaClearTimeout(region.timer);
+			region.timer = null;
+		}
+		if (region.destroyed) return;
+		region.streaming = false;
+		if (region.renderedVersion === region.version && region.renderedStreaming === false) return;
+		await this.flushLiveRegion(region, { streaming: false, force: true });
 	}
 
 	private async submitEdit(turnIndex: number): Promise<void> {
+		if (this.activeBusy()) return;
 		const text = this.editingText.trim();
 		const images = [...(this.turns[turnIndex]?.images ?? [])];
 		if (!text && images.length === 0) return;
 		this.editingTurnIndex = null;
 		this.turns = this.turns.slice(0, turnIndex);
+		this.renderTranscript(true);
 		this.inputEl.value = text;
 		this.pendingImages = images;
 		this.renderPendingImages();
@@ -1793,7 +2831,7 @@ export class ChatView extends ItemView {
 		}
 	}
 
-	private renderToolCard(parent: HTMLElement, tc: ToolCallRecord): void {
+	private renderToolCard(parent: HTMLElement, tc: ToolCallRecord): HTMLElement {
 		const cls = ["open-agent-tool-card"];
 		if (tc.mutates) cls.push("open-agent-tool-mutates");
 		if (tc.status === "ok") cls.push("open-agent-tool-ok");
@@ -1802,6 +2840,8 @@ export class ChatView extends ItemView {
 		if (tc.status === "awaiting-consent") cls.push("open-agent-tool-consent");
 
 		const card = parent.createEl("details", { cls: cls.join(" ") });
+		card.setAttribute("data-tool-id", tc.id);
+		this.toolCardEls.set(tc.id, card);
 		if (tc.status === "awaiting-consent" || (tc.name === "image_generate" && tc.status === "error")) {
 			card.setAttribute("open", "");
 		}
@@ -1841,13 +2881,13 @@ export class ChatView extends ItemView {
 					for (const other of buttons) other.disabled = true;
 					if (oaApplyConsentDecision(tc, choice)) button.setText(label);
 					this.deps.consent.resolveConsent(choice, tc.id);
-					this.scheduleRender();
+					this.patchToolCard(tc);
 				});
 			};
 			choose(addButton("Reject"), "reject", "Rejected");
 			choose(addButton("Approve all this session"), "approve-session", "Approved");
 			choose(addButton("Approve", "mod-cta"), "approve", "Approved");
-			return;
+			return card;
 		}
 
 		const argsEl = card.createEl("pre", { cls: "open-agent-tool-args-full" });
@@ -1895,6 +2935,34 @@ export class ChatView extends ItemView {
 				void this.retryImageGenerate(tc);
 			});
 		}
+		return card;
+	}
+
+	/** Replace only this tool card node, keeping its details open state and focus. */
+	private patchToolCard(tc: ToolCallRecord, parent?: HTMLElement): void {
+		const old = this.toolCardEls.get(tc.id);
+		if (!old) {
+			if (parent) this.renderToolCard(parent, tc);
+			return;
+		}
+		if (old.isConnected === false) {
+			this.toolCardEls.delete(tc.id);
+			return;
+		}
+		const holder = old.parentElement;
+		if (!holder) return;
+		const wasOpen = oaDetailsIsOpen(old);
+		const doc = old.ownerDocument as Document | undefined;
+		const wasFocused = Boolean(doc && doc.activeElement === old);
+		const temp = this.createDetachedContainer();
+		const fresh = this.renderToolCard(temp, tc);
+		if (wasOpen) fresh.setAttribute("open", "");
+		const replaceWith = (old as unknown as { replaceWith?: (node: HTMLElement) => void }).replaceWith;
+		if (typeof replaceWith === "function") replaceWith.call(old, fresh);
+		else holder.appendChild(fresh);
+		this.toolCardEls.set(tc.id, fresh);
+		if (wasFocused) fresh.focus();
+		this.scrollTranscriptToEndIfPinned();
 	}
 
 	// ─── Image retry (I8) ─────────────────────────────────────────
@@ -1915,7 +2983,7 @@ export class ChatView extends ItemView {
 		if (!validated.ok) {
 			tc.result = { ok: false, error: `ToolArgError: ${validated.error}` };
 			tc.status = "error";
-			this.renderTranscript();
+			this.patchToolCard(tc);
 			return;
 		}
 
@@ -1923,11 +2991,14 @@ export class ChatView extends ItemView {
 		tc.result = undefined;
 		owner.thinking = true;
 		owner.thinkingLabel = "Retrying image_generate…";
+		const turnSnapshot = this.turns;
 		const ctrl = new AbortController();
+		this.stoppingSessions.delete(sessionId);
 		this.inFlights.set(sessionId, ctrl);
-		this.liveTurns.set(sessionId, this.turns);
+		this.liveTurns.set(sessionId, turnSnapshot);
 		this.refreshBusyState();
-		this.renderTranscript();
+		this.patchToolCard(tc);
+		this.patchTurnThinking(owner);
 
 		const settings = this.deps.getSettings();
 		const imageModel = this.getImageModelForSend(settings);
@@ -1936,7 +3007,7 @@ export class ChatView extends ItemView {
 			const result = await runWithTimeout(
 				tool.run(validated.value, {
 					signal: ctrl.signal,
-					getConversationImages: () => this.getConversationImages(this.turns),
+					getConversationImages: () => this.getConversationImages(turnSnapshot),
 					getImageModel: () => imageModel,
 				}),
 				tool.timeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS,
@@ -1982,11 +3053,17 @@ export class ChatView extends ItemView {
 		} finally {
 			owner.thinking = false;
 			owner.thinkingLabel = undefined;
+			this.stoppingSessions.delete(sessionId);
 			this.inFlights.delete(sessionId);
 			this.liveTurns.delete(sessionId);
-			this.refreshBusyState();
-			this.renderTranscript();
-			await this.deps.sessionStore.updateTurns(sessionId, this.uiToStoredTurns(this.turns));
+			this.patchToolCard(tc);
+			this.patchTurnThinking(owner);
+			this.patchTurnImages(owner);
+			try {
+				await this.deps.sessionStore.updateTurns(sessionId, this.uiToStoredTurns(turnSnapshot));
+			} finally {
+				this.refreshBusyState();
+			}
 		}
 	}
 
@@ -2464,7 +3541,8 @@ export class ChatView extends ItemView {
 
 	private async computeAndStoreDiff(tc: ToolCallRecord): Promise<void> {
 		tc.diffRows = await this.buildDiffRows(tc);
-		this.renderTranscript();
+		// Patch only this tool card when the active session transcript still holds it.
+		if (this.toolCardEls.has(tc.id)) this.patchToolCard(tc);
 	}
 
 	private async buildDiffRows(tc: ToolCallRecord): Promise<DiffRow[]> {
@@ -2497,6 +3575,107 @@ export class ChatView extends ItemView {
 		}
 		return [];
 	}
+}
+
+/** Close an open triple-backtick or tilde fence for streaming preview only. */
+/** Result recorded for a tool call that never reached `tool_call_finished`. */
+const OA_INTERRUPTED_TOOL_RESULT: ToolResult = {
+	ok: false,
+	error: "InterruptedError",
+	details: "The tool call did not complete before the turn ended.",
+};
+
+function oaSerializeToolArgs(args: unknown): string {
+	try {
+		const serialized = JSON.stringify(args ?? {});
+		return typeof serialized === "string" ? serialized : "{}";
+	} catch {
+		return "{}";
+	}
+}
+
+function oaGeneratedImagesNote(images: GeneratedImage[]): string {
+	if (images.length === 0) return "";
+	const list = images.map((image) => `- ${image.path}`).join("\n");
+	return `Images shown in chat and available in the vault:\n${list}`;
+}
+
+function oaJoinAssistantNote(text: string, note: string): string {
+	if (note.length === 0) return text;
+	return text.length > 0 ? `${text}\n\n${note}` : note;
+}
+
+/** The text a pack turn contributes to Classic follow-up history. */
+function oaPackTurnAnswer(turn: StoredPackTurnData): string {
+	const research = turn.researchMarkdown?.trim() ?? "";
+	if (research.length > 0) return research;
+	return turn.verifiedSummary?.trim() ?? "";
+}
+
+/** Merge two user messages so the history never holds consecutive user roles. */
+function oaMergeUserContent(
+	previous: string | ChatContentPart[],
+	next: string | ChatContentPart[],
+): string | ChatContentPart[] {
+	if (typeof previous === "string" && typeof next === "string") {
+		if (previous.length === 0) return next;
+		if (next.length === 0) return previous;
+		return `${previous}\n\n${next}`;
+	}
+	const previousParts: ChatContentPart[] =
+		typeof previous === "string" ? (previous.length > 0 ? [{ type: "text", text: previous }] : []) : previous;
+	const nextParts: ChatContentPart[] =
+		typeof next === "string" ? (next.length > 0 ? [{ type: "text", text: next }] : []) : next;
+	return [...previousParts, ...nextParts];
+}
+
+function oaCloseStreamingFences(text: string): string {
+	const lines = text.split("\n");
+	let openChar = "";
+	let openLength = 0;
+	for (const line of lines) {
+		const match = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+		if (!match) continue;
+		const marker = match[1];
+		if (openChar === "") {
+			openChar = marker[0];
+			openLength = marker.length;
+			continue;
+		}
+		const rest = line.trim();
+		if (marker[0] === openChar && marker.length >= openLength && rest.replace(/[`~]/g, "").length === 0) {
+			openChar = "";
+			openLength = 0;
+		}
+	}
+	if (openChar === "") return text;
+	return `${text}\n${openChar.repeat(openLength)}`;
+}
+
+/** Swap a rendered buffer into a live target while keeping the target node identity. */
+function oaReplaceChildren(target: HTMLElement, buffer: HTMLElement): void {
+	const nodes = Array.from((buffer.childNodes ?? []) as ArrayLike<Node>);
+	const replaceChildren = (target as unknown as { replaceChildren?: (...items: Node[]) => void }).replaceChildren;
+	if (nodes.length > 0 && typeof replaceChildren === "function") {
+		replaceChildren.call(target, ...nodes);
+		return;
+	}
+	target.empty();
+	const text = buffer.textContent ?? "";
+	if (text.length > 0) target.appendText(text);
+}
+
+/** Read the open state of a details card in both the real DOM and the test mock. */
+function oaDetailsIsOpen(el: HTMLElement): boolean {
+	const candidate = el as unknown as {
+		open?: boolean;
+		attrs?: Record<string, string>;
+		hasAttribute?: (name: string) => boolean;
+	};
+	if (typeof candidate.open === "boolean") return candidate.open;
+	if (candidate.attrs && Object.prototype.hasOwnProperty.call(candidate.attrs, "open")) return true;
+	if (typeof candidate.hasAttribute === "function") return candidate.hasAttribute("open");
+	return false;
 }
 
 function withProviderDetail(sentence: string, detail: string): string {

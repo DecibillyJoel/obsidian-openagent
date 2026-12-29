@@ -1,6 +1,7 @@
 import { type App, TFile } from "obsidian";
 import { defineTool, fail, ok } from "../define";
 import { OA_MAX_IMAGE_BYTES, oaDetectImageMime, oaImageMimeFromTarget } from "../../images/attachments";
+import { oaFileSize, oaModifiedAt } from "./timestamps";
 
 interface Args {
 	path: string;
@@ -14,7 +15,7 @@ export function openAgentVaultImageTool(app: App) {
 	return defineTool<Args>({
 		name: "vault_image",
 		description:
-			"Read and display an existing vault image as visual context. The result reports exact dimensions, exact reduced aspectRatio, nearestSupportedAspectRatio, and resolution tier. Inspect source images before editing them. Images in any supported source format are internally converted to PNG before being sent to a model. When later writing an image_generate prompt, refer to displayed sources only by order (`the first image`, `the second image`), never by filename or title.",
+			"Read and display an existing vault image as visual context. The result reports exact dimensions, exact reduced aspectRatio, nearestSupportedAspectRatio, and resolution tier, and includes `modifiedAt`, the last-modified time in UTC ISO-8601 format (null when unavailable). Inspect source images before editing them. Images in any supported source format are internally converted to PNG before being sent to a model. When later writing an image_generate prompt, refer to displayed sources only by order (`the first image`, `the second image`), never by filename or title.",
 		category: "vault_read",
 		mutates: false,
 		schema: {
@@ -36,7 +37,7 @@ export function openAgentVaultImageTool(app: App) {
 			if (!(file instanceof TFile)) return fail(`ImageNotFound: ${path}`);
 			const expected = oaImageMimeFromTarget(file.path);
 			if (!expected) return fail(`UnsupportedImage: ${file.path}. Use PNG, JPEG, WebP, or GIF.`);
-			const size = file.stat?.size ?? 0;
+			const size = oaFileSize(file);
 			if (size <= 0 || size > OA_MAX_IMAGE_BYTES) {
 				return fail(`ImageTooLarge: ${file.path} exceeds the 10 MB display limit.`);
 			}
@@ -49,6 +50,7 @@ export function openAgentVaultImageTool(app: App) {
 				markdownEmbed: `![[${file.path}]]`,
 				mimeType: detected,
 				size,
+				modifiedAt: oaModifiedAt(file),
 			});
 		},
 	});

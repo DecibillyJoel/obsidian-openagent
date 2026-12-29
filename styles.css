@@ -1132,3 +1132,58 @@
 .open-agent-model-picker-pseudo {
 	margin-bottom: 0.25rem;
 }
+
+/* Assistant chat bubbles and live streaming surface */
+.open-agent-transcript {
+	overscroll-behavior: contain;
+}
+.open-agent-bubble {
+	display: flex;
+	flex-direction: column;
+	gap: 0.4rem;
+}
+.open-agent-bubble-tools {
+	gap: 0.35rem;
+}
+.open-agent-bubble-thinking:empty,
+.open-agent-turn-notices:empty,
+.open-agent-generated-images-host:empty {
+	display: none;
+}
+.open-agent-turn-header-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.5rem;
+}
+.open-agent-view .open-agent-transcript button,
+.open-agent-view .open-agent-transcript summary,
+.open-agent-view .open-agent-transcript a {
+	touch-action: manipulation;
+}
+.open-agent-view .open-agent-transcript button,
+.open-agent-view .open-agent-transcript button *,
+.open-agent-view .open-agent-transcript summary,
+.open-agent-view .open-agent-transcript summary * {
+	-webkit-user-select: none !important;
+	user-select: none !important;
+}
+.open-agent-turn-body pre,
+.open-agent-diff-table,
+.open-agent-tool-args-full,
+.open-agent-tool-result pre,
+.open-agent-work-raw-json,
+.open-agent-consent-diff-area {
+	touch-action: auto;
+}
+@media (max-width: 767px) {
+	.open-agent-turn-edit-btn,
+	.open-agent-turn-thoughts-toggle,
+	.open-agent-consent-inline-buttons button,
+	.open-agent-tool-more,
+	.open-agent-tool-open,
+	.open-agent-tool-retry {
+		min-height: 44px;
+		min-width: 44px;
+	}
+}
