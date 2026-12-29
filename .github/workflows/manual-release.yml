@@ -29,10 +29,19 @@ on:
         description: Set the prerelease label. An empty value uses the config value, then rc.
         type: string
         default: ""
+      protectedBranchAction:
+        description: Choose pr to open a pull request when the default branch is protected, or bypass to push directly.
+        type: choice
+        options:
+          - pr
+          - bypass
+        default: pr
       version:
         description: Set an explicit version. Required for explicit bump or catch-up with no version fields.
         type: string
         default: ""
+  pull_request:
+    types: [closed]
 
 permissions: {}
 
@@ -42,8 +51,10 @@ concurrency:
 
 jobs:
   release:
+    if: github.event_name == 'workflow_dispatch'
     permissions:
       contents: write
+      pull-requests: write
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -60,7 +71,7 @@ jobs:
         with:
           persist-credentials: false
           repository: DecibillyJoel/repo-ops
-          ref: v2
+          ref: v3
           path: .repo-ops
 
       - name: Read config
@@ -127,12 +138,23 @@ jobs:
         run: node ../.repo-ops/scripts/verify-version.mjs "$VERSION"
 
       - name: Commit version and create tag
+        id: pr
         if: inputs.mode == 'bump'
+        working-directory: repo
         env:
           VERSION: ${{ steps.plan.outputs.version }}
           TAG: ${{ steps.plan.outputs.tag }}
-        working-directory: repo
-        run: node ../.repo-ops/scripts/version-git.mjs "$TAG" --version "$VERSION"
+          REPO: ${{ github.repository }}
+          BASE: ${{ github.event.repository.default_branch }}
+          PROTECTED_BRANCH_ACTION: ${{ inputs.protectedBranchAction }}
+        run: |
+          result=$(node ../.repo-ops/scripts/release-git.mjs "$TAG" --version "$VERSION" --repo "$REPO" --base "$BASE" --workflow manual-release --release --protected-branch-action "$PROTECTED_BRANCH_ACTION")
+          pull_request=$(jq -r '.pullRequest' <<<"$result")
+          echo "pull_request=${pull_request}" >> "$GITHUB_OUTPUT"
+          echo "url=$(jq -r '.url' <<<"$result")" >> "$GITHUB_OUTPUT"
+          if [ "$pull_request" = "true" ]; then
+            echo "::notice::Merge the release pull request to create ${TAG} and publish the release."
+          fi
 
       - name: Check catch-up state
         id: catchup
@@ -158,14 +180,108 @@ jobs:
         run: node ../.repo-ops/scripts/create-tag.mjs "$TAG" --repair
 
       - name: Build
-        if: inputs.mode == 'bump' || contains(steps.catchup.outputs.actions, 'create-release')
+        if: >-
+          (inputs.mode == 'bump' && steps.pr.outputs.pull_request != 'true') ||
+          contains(steps.catchup.outputs.actions, 'create-release')
         working-directory: repo
         run: node ../.repo-ops/scripts/build.mjs
 
       - name: Create GitHub release
-        if: inputs.mode == 'bump' || contains(steps.catchup.outputs.actions, 'create-release')
+        if: >-
+          (inputs.mode == 'bump' && steps.pr.outputs.pull_request != 'true') ||
+          contains(steps.catchup.outputs.actions, 'create-release')
         env:
           VERSION: ${{ steps.plan.outputs.version || steps.catchup.outputs.version }}
           TAG: ${{ steps.plan.outputs.tag || steps.catchup.outputs.tag }}
+        working-directory: repo
+        run: node ../.repo-ops/scripts/create-release.mjs "$TAG" --version "$VERSION"
+
+  publish:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'repo-ops-release/manual-release/')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.event.repository.default_branch }}
+          path: repo
+
+      - name: Check out repo-ops
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: DecibillyJoel/repo-ops
+          ref: v3
+          path: .repo-ops
+
+      - name: Read config
+        id: config
+        working-directory: repo
+        run: |
+          config=$(node ../.repo-ops/scripts/config.mjs)
+          nodeVersion=$(jq -r '.build.nodeVersion' <<<"$config")
+          echo "nodeVersion=${nodeVersion}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ steps.config.outputs.nodeVersion }}
+
+      - name: Enable Corepack
+        run: corepack enable
+
+      - name: Install repo-ops
+        working-directory: .repo-ops
+        run: npm ci
+
+      - name: Configure git authentication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh auth setup-git
+
+      - name: Check merged release state
+        id: state
+        working-directory: repo
+        run: |
+          state=$(node ../.repo-ops/scripts/catch-up-state.mjs)
+          echo "version=$(jq -r '.version' <<<"$state")" >> "$GITHUB_OUTPUT"
+          echo "tag=$(jq -r '.tag' <<<"$state")" >> "$GITHUB_OUTPUT"
+          echo "actions=$(jq -r '.actions | join(",")' <<<"$state")" >> "$GITHUB_OUTPUT"
+
+      - name: Verify merged version
+        if: steps.state.outputs.actions != ''
+        env:
+          VERSION: ${{ steps.state.outputs.version }}
+        working-directory: repo
+        run: node ../.repo-ops/scripts/verify-version.mjs "$VERSION"
+
+      - name: Create tag
+        if: contains(steps.state.outputs.actions, 'create-tag')
+        env:
+          TAG: ${{ steps.state.outputs.tag }}
+        working-directory: repo
+        run: node ../.repo-ops/scripts/create-tag.mjs "$TAG"
+
+      - name: Build
+        if: contains(steps.state.outputs.actions, 'create-release')
+        working-directory: repo
+        run: node ../.repo-ops/scripts/build.mjs
+
+      - name: Create GitHub release
+        if: contains(steps.state.outputs.actions, 'create-release')
+        env:
+          VERSION: ${{ steps.state.outputs.version }}
+          TAG: ${{ steps.state.outputs.tag }}
         working-directory: repo
         run: node ../.repo-ops/scripts/create-release.mjs "$TAG" --version "$VERSION"
